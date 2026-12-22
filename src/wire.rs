@@ -340,6 +340,18 @@ impl VerifiedAnswer {
 }
 
 pub fn verified_answer(bytes: &[u8], model: &str, max_tokens: u32) -> Option<VerifiedAnswer> {
+    let mut answer = validate_response(bytes, model, max_tokens)?;
+    answer.body["model"] = json!(format!("openrouter/{model}"));
+    Some(answer)
+}
+
+/// A listener returns the public model ID rather than the upstream ID.
+pub fn verified_reply(bytes: &[u8], model: &str, max_tokens: u32) -> Option<Value> {
+    validate_response(bytes, &format!("openrouter/{model}"), max_tokens)
+        .map(VerifiedAnswer::into_json)
+}
+
+fn validate_response(bytes: &[u8], model: &str, max_tokens: u32) -> Option<VerifiedAnswer> {
     let response: Response = serde_json::from_slice(bytes).ok()?;
     let usage = response.usage;
     let [choice] = response.choices;
@@ -399,7 +411,7 @@ pub fn verified_answer(bytes: &[u8], model: &str, max_tokens: u32) -> Option<Ver
     });
     let mut answer = json!({
         "object": "chat.completion",
-        "model": format!("openrouter/{model}"),
+        "model": response.model,
         "choices": [{
             "index": 0,
             "message": {"role": role, "content": content},

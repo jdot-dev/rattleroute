@@ -1,5 +1,6 @@
 //! RattleRoute gates a loopback client's requests to a single OpenRouter model.
 mod admission;
+mod ask;
 mod checker;
 mod demo;
 mod lease;
@@ -42,6 +43,7 @@ use tokio::{
 };
 
 const OPENROUTER: &str = "https://openrouter.ai/api/v1";
+const DEFAULT_PORT: u16 = 20138;
 const RPM: usize = 30;
 const BODY_LIMIT: usize = 128 * 1024;
 const CATALOG_LIMIT: usize = 12 * 1024 * 1024;
@@ -51,6 +53,7 @@ const HELP: &str = "RattleRoute  |  A local gateway for zero-price OpenRouter re
 Usage: rr <command>
 
   demo               Simulate a missing receipt offline, with a temporary ledger
+  ask [--json]       Read one prompt from stdin and send it to a local rr listener
   init               Create a private ledger once
   status [--json]    Inspect the ledger while the server is stopped
   serve              Listen on 127.0.0.1 (RR_PORT defaults to 20138)
@@ -62,6 +65,7 @@ Usage: rr <command>
 Single lane: set RR_MODEL to provider/model:free, RR_LEDGER to an absolute
 path in a private 0700 directory and RR_MAX_REQUESTS to 1..=256 (default 16).
 Serving also needs distinct RR_CLIENT_KEY and RR_OPENROUTER_KEY values.
+Clients use RR_MODEL, RR_CLIENT_KEY and optionally RR_PORT. See rr ask --help.
 Optional: RR_LEASE, or both RR_RATTLE and RR_RATTLE_SHA256.
 A restart never clears a pending debit or replenishes a ledger.";
 
@@ -81,7 +85,7 @@ fn number<T: std::str::FromStr>(name: &'static str, default: T) -> Result<T, &'s
     }
 }
 
-fn validate_budget(model: &str, requests: u32) -> Result<(), &'static str> {
+fn validate_model(model: &str) -> Result<(), &'static str> {
     let slug = |s: &str| {
         s.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
             && s.bytes()
@@ -96,9 +100,24 @@ fn validate_budget(model: &str, requests: u32) -> Result<(), &'static str> {
     if !valid || model.len() > 160 {
         return Err("RR_MODEL must be one provider/model:free ID");
     }
+    Ok(())
+}
 
+fn validate_budget(model: &str, requests: u32) -> Result<(), &'static str> {
+    validate_model(model)?;
     if !(1..=256).contains(&requests) {
         return Err("invalid request budget");
+    }
+    Ok(())
+}
+
+fn validate_key(key: &str) -> Result<(), &'static str> {
+    if !(32..=512).contains(&key.len())
+        || !key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._~+/=".contains(&b))
+    {
+        return Err("keys must be 32 to 512 ASCII bearer-token characters");
     }
     Ok(())
 }
@@ -109,22 +128,15 @@ impl Config {
             model,
             client: env::var("RR_CLIENT_KEY").map_err(|_| "RR_CLIENT_KEY")?,
             provider: env::var("RR_OPENROUTER_KEY").map_err(|_| "RR_OPENROUTER_KEY")?,
-            port: number("RR_PORT", 20138)?,
+            port: number("RR_PORT", DEFAULT_PORT)?,
             requests,
         })
     }
 
     fn validate(&self) -> Result<(), &'static str> {
         validate_budget(&self.model, self.requests)?;
-        for key in [&self.client, &self.provider] {
-            if !(32..=512).contains(&key.len())
-                || !key
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"-._~+/=".contains(&b))
-            {
-                return Err("keys must be 32 to 512 ASCII bearer-token characters");
-            }
-        }
+        validate_key(&self.client)?;
+        validate_key(&self.provider)?;
         if self.client == self.provider {
             return Err("keys must differ");
         }
@@ -470,6 +482,9 @@ async fn run() -> Result<(), &'static str> {
             return Ok(());
         }
         (Some(arg), None) if arg == "demo" => return demo::run(),
+        (Some(arg), flag) if arg == "ask" && args.next().is_none() => {
+            return ask::run(flag.as_deref()).await;
+        }
         (Some(arg), None) if arg == "serve" => Action::Serve,
         (Some(arg), None) if arg == "init" => Action::Init,
         (Some(arg), None) if arg == "status" => Action::Status { json: false },

@@ -31,6 +31,16 @@ The demo simulates the missing receipt. To see the failure with real processes, 
 cargo test --locked --bin rr kill_after_upstream_acceptance_cannot_repeat_a_dispatch
 ```
 
+## Ask without HK
+
+With a [configured listener](docs/operations.md#serve-one-model) running, set `RR_MODEL` and `RR_CLIENT_KEY` in a separate client shell. This command sends one prompt to OpenRouter through the listener. Add `--json` to see the verified usage.
+
+```sh
+printf '%s\n' 'What is 18 plus 24? Reply in digits.' | ./target/debug/rr ask
+```
+
+The client needs no provider key or ledger access. Other clients can use the same [HTTP contract](docs/operations.md#client-contract), including [HK](docs/hk.md).
+
 ## What a request goes through
 
 1. Authenticate the local client. Accept bounded, non-streaming text for one exact `:free` model per listener.

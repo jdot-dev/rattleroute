@@ -166,6 +166,31 @@ async fn check(request: reqwest::RequestBuilder, status: u16) -> Value {
 }
 
 #[tokio::test]
+async fn ask_obeys_the_same_ledger_without_a_planning_ticket() {
+    let f = Fixture::new().await;
+    let port = f.root.rsplit_once(':').unwrap().1.parse().unwrap();
+    let ask = |key| ask::send(port, key, MODEL, 32, "hello");
+    assert!(ask(PROVIDER).await.is_err());
+    assert_eq!(f.catalogs(), 0);
+    assert_eq!(f.posts().await, 0);
+
+    let reply = ask(CLIENT).await.unwrap();
+    assert_eq!(reply["choices"][0]["message"]["content"], "MOCK_OK");
+    assert_eq!(reply["model"], format!("openrouter/{MODEL}"));
+    assert_eq!(reply["usage"]["cost"], 0);
+    assert_eq!(f.catalogs(), 1);
+    assert_eq!(f.posts().await, 1);
+    assert_eq!(f.gateway.ledger.lock().await.remaining(), 3);
+
+    f.mock.0.reply.lock().await.1["usage"]["cost"] = json!("0.01");
+    assert!(ask(CLIENT).await.unwrap_err().contains("ledger"));
+    assert!(f.gateway.ledger.lock().await.halted());
+    assert!(ask(CLIENT).await.unwrap_err().contains("refused"));
+    assert_eq!(f.posts().await, 2);
+    assert_eq!(f.gateway.ledger.lock().await.remaining(), 2);
+}
+
+#[tokio::test]
 #[ignore = "requires Python 3 for the standalone client example"]
 async fn standalone_client_sends_one_chat_and_never_retries_an_uncertain_post() {
     let fixture = Fixture::new().await;
@@ -416,6 +441,68 @@ async fn positive_rate_limit_is_separate_from_dispatch_budget() {
     check(f.post().json(&body()), 429).await;
     assert_eq!((f.catalogs(), f.posts().await), (RPM, 0));
     assert_eq!(f.gateway.ledger.lock().await.remaining(), 4);
+}
+
+#[tokio::test]
+#[ignore = "set HK_TEST_BINARY to a trusted HK build with --gateway-model"]
+async fn hk_generated_plan_and_ask_share_the_listener_budget() {
+    let hk = env::var_os("HK_TEST_BINARY").expect("HK_TEST_BINARY missing");
+    assert!(Path::new(&hk).is_absolute());
+    let work = tempfile::tempdir().unwrap();
+    let f = Fixture::with_config(Config {
+        requests: 2,
+        ..config()
+    })
+    .await;
+    let port = f.root.rsplit_once(':').unwrap().1;
+    let ask = || ask::send(port.parse().unwrap(), CLIENT, MODEL, 32, "hello");
+    ask().await.unwrap();
+    assert_eq!(f.gateway.ledger.lock().await.remaining(), 1);
+
+    let command = || {
+        let mut cmd = tokio::process::Command::new(&hk);
+        cmd.kill_on_drop(true)
+            .env_clear()
+            .env("HOME", work.path())
+            .current_dir(work.path())
+            .arg("swarm");
+        cmd
+    };
+    let init = command()
+        .args([
+            "init",
+            "plan",
+            "--gateway-model",
+            MODEL,
+            "--gateway-port",
+            port,
+            "--requests",
+            "4",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(init.status.success(), "{init:?}");
+    f.mock.0.reply.lock().await.1["choices"][0]["message"]["content"] =
+        json!("Immediate retries can overload the queue.");
+    let result = timeout(
+        Duration::from_secs(20),
+        command()
+            .env("RR_CLIENT_KEY", CLIENT)
+            .args(["run", "plan", "--allow-cloud", "--out", "run", "--json"])
+            .output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(report["counts"]["done"], 1);
+    assert_eq!(report["providers"][0]["verified_zero"], 1);
+    assert_eq!(report["providers"][0]["remaining"], 3);
+    assert_eq!(f.gateway.ledger.lock().await.remaining(), 0);
+    assert!(ask().await.unwrap_err().contains("refused"));
+    assert_eq!(f.posts().await, 2);
 }
 
 #[tokio::test]

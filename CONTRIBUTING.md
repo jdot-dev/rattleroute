@@ -15,6 +15,12 @@ CI also checks Rust 1.89. With Python 3, exercise the one-shot client against a 
 cargo test --locked --bin rr standalone_client_sends_one_chat -- --ignored
 ```
 
+With a trusted HK binary that supports `swarm init --gateway-model`, check that the standalone client and an HK task consume the same two-request allowance.
+
+```sh
+HK_TEST_BINARY=/absolute/path/to/hk cargo test --locked --bin rr hk_generated_plan -- --ignored
+```
+
 ## Pick a boundary to test
 
 - [Wire format](src/wire.rs) checks requests, catalog entries and replies. Add a case for both the accepted input and the nearest ambiguous one.

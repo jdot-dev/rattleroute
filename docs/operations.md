@@ -39,7 +39,15 @@ Run `"$rr" serve` in the foreground. The listener binds `127.0.0.1:20138`. Set `
 
 ### Send one live request
 
-In a separate terminal, supply the **client** key, `RR_MODEL` and the matching port if changed. Keep the provider key in the server process. From the repository root, `python3 -IB examples/ask.py` sends a single arithmetic prompt to the gateway for external inference. The script never retries. A valid response prints quoted text. Check its content yourself.
+In a separate terminal, supply `RR_CLIENT_KEY`, `RR_MODEL` and the matching `RR_PORT` if changed. Keep the provider key in the server process. Only send material cleared for external inference.
+
+```sh
+printf '%s\n' 'What is 18 plus 24? Reply in digits.' | ./target/debug/rr ask --json
+```
+
+`rr ask` reads a UTF-8 prompt from stdin and sends one POST to the loopback listener. The entire encoded request must fit in 128 KiB. `RR_MAX_TOKENS` defaults to 384 and accepts 1–4096. The client checks the settlement stage, model, usage and cost before printing. Omit `--json` for plain text. Model output remains untrusted.
+
+An error leaves stdout empty unless the output stream itself failed. The client never retries. For uncertain outcomes, [inspect the ledger](#when-a-request-fails). For a minimal HTTP example using only the Python standard library, see [ask.py](../examples/ask.py).
 
 ### Client contract
 
