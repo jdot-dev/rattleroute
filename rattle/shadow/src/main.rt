@@ -1,0 +1,25 @@
+//! Batch filter for offline vectors and gateway checks. No command, file or network API.
+#![never_panics]
+
+mod decide;
+
+use std::io;
+
+#[unconfined]
+fn main() -> u8 {
+    loop {
+        let mut frame = [0u8; 64];
+        let mut used = 0;
+        while used < 64 {
+            match io::read(0, &mut frame[used..]) {
+                Ok(0) => return if used == 0 { 0 } else { 2 },
+                Ok(n) => used += n,
+                Err(_) => return 1,
+            }
+        }
+        let Some(answer) = decide::decide(&frame) else { return 2 };
+        if io::write_all(1, &answer).is_err() {
+            return 1;
+        }
+    }
+}

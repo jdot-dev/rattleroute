@@ -1,0 +1,13 @@
+/target/
+/.worktrees/
+.env
+.env.*
+*.key
+*.pem
+*.ledger
+*.lease
+/state/
+/rattle/bazel-*
+/rattle/MODULE.bazel.lock
+__pycache__/
+*.pyc

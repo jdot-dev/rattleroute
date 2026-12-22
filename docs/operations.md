@@ -1,0 +1,82 @@
+# Running RattleRoute
+
+The examples use `rr=./target/debug/rr` from the [source build](../README.md#try-a-crash-recovery-offline). A lane is one listener with one model, one client key, one ledger and at most one request in flight.
+
+## Practice without credentials
+
+Run this in a disposable shell. `example/model-a:free` is a placeholder. Both commands are offline.
+
+```sh
+umask 077
+rr=./target/debug/rr
+dir=$(mktemp -d)
+export RR_LEDGER="$dir/requests.ledger" RR_MAX_REQUESTS=4
+export RR_MODEL=example/model-a:free
+"$rr" init
+"$rr" status --json
+```
+
+Expect `remaining` to be 4, `pending` to be false and `state` to be `ready`. The ledger binds the model and limit at creation. Repeating `init` cannot reset it. Exit this shell before configuring a live lane.
+
+## Serve one model
+
+Use a persistent private directory on a local filesystem. The path must be absolute with a canonical parent. The directory must have mode `0700`. The ledger, lease and pool manifest must be regular files with mode `0600`, one hard link and the same owner as their parent. Avoid symlinks.
+
+In the server shell, set `RR_MODEL` to the exact ID you chose, such as `vendor/model:free`, without an `openrouter/` prefix. Confirm its current availability and account limits independently. Set the request limit once, from 1 to 256. The default is 16.
+
+```sh
+umask 077
+rr=./target/debug/rr
+mkdir -p "$HOME/.local/state/rattleroute"
+export RR_LEDGER="$HOME/.local/state/rattleroute/requests.ledger"
+export RR_MAX_REQUESTS=4
+test -n "$RR_MODEL" && "$rr" init
+```
+
+Have your secret manager supply two distinct environment variables to the server. Use `RR_OPENROUTER_KEY` for the provider key and `RR_CLIENT_KEY` for an independently generated random client secret. Each must be 32–512 characters from ASCII letters, digits or `-._~+/=`. Never put their values in a manifest, command line or ticket.
+
+Run `"$rr" serve` in the foreground. The listener binds `127.0.0.1:20138`. Set `RR_PORT` to change the port. On restart use the same model, limit and ledger and run `serve` directly.
+
+### Send one live request
+
+In a separate terminal, supply the **client** key, `RR_MODEL` and the matching port if changed. Keep the provider key in the server process. From the repository root, `python3 -IB examples/ask.py` sends a single arithmetic prompt to the gateway for external inference. The script never retries. A valid response prints quoted text. Check its content yourself.
+
+### Client contract
+
+Use exactly one `Authorization: Bearer …` header. Omit query strings and `Origin`. The process allows 30 authenticated attempts per rolling minute, including catalog checks. The rate window is in memory. It is separate from the persistent dispatch allowance.
+
+| Request | Expected behavior |
+| --- | --- |
+| `GET /v1/models` | Checks the provider catalog, returns the exact model and an `hk` planning object. No chat debit. |
+| `POST /v1/chat/completions` | Checks a fresh quote even after a successful GET. A settled answer has `x-hk-stage: settled`. |
+
+Use [the sample request](../examples/ask.py) as the schema. Send JSON up to 128 KiB and prefix the model with `openrouter/`. Supply 1–64 nonempty text messages using `system`, `assistant` or `user`, ending with `user`. Set `max_tokens` to 1–4096. Optional `temperature` is between 0 and 2. Include the sample's `stream`, `provider` and `usage` fields exactly. Unknown request fields are rejected.
+
+## When a request fails
+
+Read `x-hk-stage` together with `x-hk-code`. A missing response or stage leaves the outcome uncertain. **Do not replay a timed-out POST automatically.**
+
+| Stage | Action |
+| --- | --- |
+| `refused` | This request was refused before dispatch. Check the code. A `review` code refers to an earlier debit. A `stale` ticket requires a new plan. |
+| `pending` | An attempt was debited and its result could not be verified. Stop the lane and reconcile provider records. |
+| `unknown` | A storage operation failed. Preserve the files and check the filesystem and provider records. |
+
+Stop the server before `"$rr" status --json`. The command takes the same exclusive lock. `ready` permits further dispatch, `exhausted` ends the allowance, and `review` marks an unsettled debit. The ledger records the model, limit and a sequence of debits (`D`) and verified zero-cost settlements (`Z`). It stores neither prompts nor replies. A pending ordinal identifies a journal entry and cannot identify the originating client by itself.
+
+There is no automatic refund, reset or repair. Preserve a disputed ledger. If you authorize a new allowance after reconciliation, give it a distinct path and account for all earlier attempts. Copying or rolling back a ledger defeats the bound.
+
+## Run a pool
+
+Start from [lanes.json](../examples/lanes.json). Place your edited copy in a private directory. The manifest names environment variables for secrets. Set a total limit of 1–256, then assign at most that many attempts across 1–16 lanes. Give every lane a separate port, client secret, ledger and lease. Provider keys may be shared. Initialize each ledger once with `rr init` and the matching `RR_MODEL`, `RR_MAX_REQUESTS` and `RR_LEDGER`.
+
+Each lease is a private JSON file of at most 512 bytes with a revision and a future Unix time in seconds. For example, inside the private directory, create a one-hour grant at a **new** path.
+
+```sh
+(umask 077; set -C; printf '{"revision":"trial-1","expires_at":%s}\n' \
+  "$(( $(date +%s) + 3600 ))" > grant-A.json)
+```
+
+Use a unique grant file for each lane. A change, deletion or expiry observed by the process closes that grant until restart. An in-flight request may still finish. A single lane can opt in with `RR_LEASE`. Unset it for pools.
+
+Use `rr pool-status /absolute/path/lanes.json` while stopped, then `rr serve-pool /absolute/path/lanes.json` with all named keys available. All listeners share the minute limit. Each keeps its own ledger, so an unsettled debit stops only that lane.

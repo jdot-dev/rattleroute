@@ -1,0 +1,179 @@
+-- One list entry per decision, with its post-decision request budget.
+-- No assumption about provider billing, time, or the source of the price flag.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌≤◌
+from std.Bool use Bool, false, true, cond, not, ◌&&◌
+from native.Bool use eqb, ltb
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Path use ◌≡◌
+
+abbrev pub charge : Bool → ℕ
+charge true = 1
+charge false = 0
+
+abbrev pub Conserves : ℕ → Bool → ℕ → Type 0
+Conserves before sent after = after + charge sent ≡ before
+
+pub sent_count : List (Bool × ℕ) → ℕ
+sent_count [] = 0
+sent_count (entry ∷ rest) = charge entry.0 + sent_count rest
+
+pub Ledger : ℕ → List (Bool × ℕ) → ℕ → Type 0
+Ledger before [] final = before ≡ final
+Ledger before (entry ∷ rest) final =
+  Conserves before entry.0 entry.1 × Ledger entry.1 rest final
+
+pub accounting : (initial : ℕ) (history : List (Bool × ℕ)) (final : ℕ) →
+    Ledger initial history final → sent_count history + final ≡ initial
+unfolding sent_count Ledger
+accounting initial [] final ok = omega
+accounting initial (entry ∷ rest) final ok =
+    omega (ok.0, accounting entry.1 rest final ok.1)
+
+pub within_budget : (initial : ℕ) (history : List (Bool × ℕ)) (final : ℕ) →
+    Ledger initial history final → sent_count history ≤ initial
+within_budget initial history final ok = omega (accounting initial history final ok)
+
+-- The only admitted prices are ASCII 0 or 0. followed by at least one 0.
+abbrev pub zero_tail : List ℕ → Bool
+zero_tail [] = true
+zero_tail (digit ∷ rest) = eqb digit 48 && zero_tail rest
+
+abbrev pub zero_spelling : List ℕ → Bool
+zero_spelling [] = false
+zero_spelling (digit ∷ []) = eqb digit 48
+zero_spelling (_ ∷ _ ∷ []) = false
+zero_spelling (digit ∷ dot ∷ first ∷ rest) =
+    eqb digit 48 && eqb dot 46 && eqb first 48 && zero_tail rest
+
+-- Read a fixed-length journal. ASCII 46 starts unused space, 68 spends
+-- a permit and 90 records a verified answer. A pending tail is valid but closed.
+abbrev pub scan : ℕ → Bool → Bool → List ℕ → Bool × (ℕ × Bool)
+scan n pending gap [] = (true, (n, pending))
+scan n pending gap (event ∷ rest) =
+    cond (eqb event 46) (scan n pending true rest)
+    (cond (not gap && eqb event 68 && not pending && ltb 0 n) (scan (n - 1) true false rest)
+    (cond (not gap && eqb event 90 && pending) (scan n false false rest)
+    (false, (n, pending))))
+
+-- Fold the public/private status of each ancestor on a dependency path.
+abbrev pub path_public : List Bool → Bool
+path_public [] = true
+path_public (node ∷ rest) = node && path_public rest
+
+abbrev pub permit : Bool → Bool → Bool → Bool → Bool
+permit opt_in marked tools private = opt_in && not private && marked && not tools
+
+pub blocked_path : (before after : List Bool) → path_public (before ++ (false ∷ after)) ≡ false
+blocked_path [] after = grind_qf
+blocked_path (node ∷ rest) after = grind_qf (blocked_path rest after)
+
+pub private_ancestor : (before after : List Bool) (opt_in marked tools : Bool) →
+    permit opt_in marked tools (not (path_public (before ++ (false ∷ after)))) ≡ false
+private_ancestor before after opt_in marked tools = grind_qf (blocked_path before after)
+
+abbrev pub count : ℕ → List ℕ → ℕ
+count code [] = 0
+count code (event ∷ rest) = charge (eqb event code) + count code rest
+
+-- Valid restarts preserve every debit. Each receipt matches one earlier debit,
+-- except for a possible single unfinished request handed in to the scan.
+pub journal_accounting : (n : ℕ) (pending gap : Bool) (events : List ℕ) →
+    (scan n pending gap events).0 ≡ true →
+    (count 68 events + (scan n pending gap events).1.0 ≡ n)
+    × (charge pending + count 68 events ≡ count 90 events + charge (scan n pending gap events).1.1)
+journal_accounting n pending gap [] ok = grind_qf
+journal_accounting n pending gap (event ∷ rest) ok =
+    grind_qf (journal_accounting n pending true rest,
+              journal_accounting (n - 1) true false rest,
+              journal_accounting n false false rest)
+
+-- A pool has one independent, initially idle journal per route. Their events
+-- can interleave arbitrarily. No assumption that every dispatch has settled.
+abbrev pub Lane : Type 0
+Lane = ℕ × List ℕ
+
+abbrev pub valid_pool : List Lane → Bool
+valid_pool [] = true
+valid_pool (l ∷ ls) = (scan l.0 false false l.1).0 && valid_pool ls
+
+abbrev pub capacity : List Lane → ℕ
+capacity [] = 0
+capacity (l ∷ ls) = l.0 + capacity ls
+
+abbrev pub remaining_pool : List Lane → ℕ
+remaining_pool [] = 0
+remaining_pool (l ∷ ls) = (scan l.0 false false l.1).1.0 + remaining_pool ls
+
+abbrev pub pending_pool : List Lane → ℕ
+pending_pool [] = 0
+pending_pool (l ∷ ls) = charge (scan l.0 false false l.1).1.1 + pending_pool ls
+
+abbrev pub events_pool : ℕ → List Lane → ℕ
+events_pool code [] = 0
+events_pool code (l ∷ ls) = count code l.1 + events_pool code ls
+
+pub pool_accounting : (ls : List Lane) → valid_pool ls ≡ true →
+    (events_pool 68 ls + remaining_pool ls ≡ capacity ls)
+    × (events_pool 90 ls + pending_pool ls ≡ events_pool 68 ls)
+pool_accounting [] ok = grind_qf
+pool_accounting (l ∷ ls) ok =
+    grind_qf (journal_accounting l.0 false false l.1, pool_accounting ls)
+
+-- Split once when loading a pool. This relation connects each subtraction
+-- performed by allocate to the final bound, even when capacity is left unused.
+abbrev pub Split : ℕ → List Lane → ℕ → Type 0
+Split n [] left = n ≡ left
+Split n (l ∷ ls) left = (l.0 ≤ n) × Split (n - l.0) ls left
+
+pub split_capacity : (n : ℕ) (ls : List Lane) (left : ℕ) →
+    Split n ls left → capacity ls + left ≡ n
+split_capacity n [] left ok = omega
+split_capacity n (l ∷ ls) left ok =
+    omega (ok.0, split_capacity (n - l.0) ls left ok.1)
+
+pub pooled_budget : (n : ℕ) (ls : List Lane) (left : ℕ) →
+    Split n ls left → valid_pool ls ≡ true →
+    (events_pool 68 ls ≤ n)
+    × (events_pool 90 ls + pending_pool ls + remaining_pool ls + left ≡ n)
+pooled_budget n ls left split ok =
+    grind_qf (split_capacity n ls left split, pool_accounting ls ok)
+
+-- No ranking or retry can authorize a private cloud candidate.
+abbrev pub eligible : Bool → Bool → Bool → Bool → Bool → Bool
+eligible cloud allowed healthy fits idle =
+    cond cloud allowed true && healthy && fits && idle
+
+pub rerouting_private : (before after : List Bool) (opt_in marked tools healthy fits idle : Bool) →
+    eligible true (permit opt_in marked tools (not (path_public (before ++ (false ∷ after)))))
+        healthy fits idle ≡ false
+rerouting_private before after opt_in marked tools healthy fits idle =
+    grind_qf (private_ancestor before after opt_in marked tools)
+
+-- The audit adapter starts on even boundaries. From the final balance and
+-- whether a receipt is pending, the used length of a valid journal is unique.
+pub journal_extent : (n : ℕ) (events : List ℕ) →
+    (scan n false false events).0 ≡ true →
+    count 68 events + count 90 events
+      + (scan n false false events).1.0 + (scan n false false events).1.0
+      + charge (scan n false false events).1.1 ≡ n + n
+journal_extent n events ok =
+    grind_qf (journal_accounting n false false events ok)
+
+-- No later fragment can turn a padded tail into a receipt or a dispatch.
+pub padding_stable : (n : ℕ) (pending : Bool) (events : List ℕ) →
+    (scan n pending true events).0 ≡ true →
+    ((scan n pending true events).1.0 ≡ n)
+    × ((scan n pending true events).1.1 ≡ pending)
+    × (count 68 events + count 90 events ≡ 0)
+padding_stable n pending [] ok = grind_qf
+padding_stable n pending (event ∷ rest) ok =
+    grind_qf (padding_stable n pending rest)
+
+-- A valid piece can be tested against a specified prefix length without
+-- trusting a separate count of the two marker types.
+pub audit_fragment : (n used left : ℕ) (pending : Bool) (events : List ℕ) →
+    scan n false false events ≡ (true, (left, pending)) →
+    used + left + left + charge pending ≡ n + n →
+    count 68 events + count 90 events ≡ used
+audit_fragment n used left pending events result width =
+    grind_qf (journal_extent n events)

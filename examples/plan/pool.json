@@ -1,0 +1,24 @@
+{
+  "concurrency": 1,
+  "providers": [
+    {
+      "name": "rr",
+      "kind": "gateway",
+      "base_url": "http://127.0.0.1:20138/v1",
+      "api_key_env": "RR_CLIENT_KEY",
+      "models": [
+        {
+          "id": "openrouter/example/model-a:free",
+          "capabilities": [
+            "review"
+          ]
+        }
+      ],
+      "slots": 1,
+      "quota": {
+        "requests": 4,
+        "window_secs": 86400
+      }
+    }
+  ]
+}

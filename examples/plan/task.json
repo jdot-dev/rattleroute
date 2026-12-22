@@ -1,0 +1,29 @@
+{
+  "id": "example",
+  "metadata": {
+    "hk.privacy": "shareable"
+  },
+  "accept": [
+    {
+      "type": "must_match",
+      "path": "answer.md",
+      "pattern": "^\\s*return used < limit\\s*$"
+    }
+  ],
+  "prompt": "A job may retry only while the number of retries used is strictly below the limit. Fix this Python guard by changing one comparison operator. Return only the corrected line. Current line is return used <= limit",
+  "policy": {
+    "name": "review",
+    "system_prompt": "Return exactly one line of plain Python without Markdown.",
+    "max_output_tokens": 80
+  },
+  "route": {
+    "model": "auto",
+    "base_url": "swarm://pool"
+  },
+  "limits": {
+    "max_turns": 1,
+    "wall_clock_secs": 75
+  },
+  "tools": [],
+  "result_file": "answer.md"
+}

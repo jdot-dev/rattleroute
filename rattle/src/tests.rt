@@ -1,0 +1,188 @@
+//! Executable cross-checks. A nonzero test return is a failure.
+use super::{balanced, cloud_allowed, explicit_zero, itemized, release, replay, reserve, shareable, step};
+
+#[test]
+fn last_dispatch() -> u8 {
+    let (sent, left) = reserve(1, 4096, true, true, false);
+    let (again, after) = reserve(left, 1, true, true, false);
+    if sent && left == 0 && !again && after == 0 { 0 } else { 1 }
+}
+
+#[test]
+fn denied_dispatches_preserve_the_budget() -> u8 {
+    let price = reserve(2, 1, true, false, false);
+    let route = reserve(2, 1, false, true, false);
+    let halted = reserve(2, 1, true, true, true);
+    let empty = reserve(2, 0, true, true, false);
+    let large = reserve(2, 4097, true, true, false);
+    if !price.0 && price.1 == 2 && !route.0 && route.1 == 2
+        && !halted.0 && halted.1 == 2 && !empty.0 && empty.1 == 2
+        && !large.0 && large.1 == 2
+    {
+        0
+    } else {
+        1
+    }
+}
+
+#[test]
+fn unfinished_dispatch_stays_closed() -> u8 {
+    let debit = step(2, false, b'D');
+    let retry = step(debit.1, debit.2, b'D');
+    let junk = step(retry.1, retry.2, 255);
+    let settle = step(junk.1, junk.2, b'Z');
+    let duplicate = step(settle.1, settle.2, b'Z');
+    let empty = step(0, false, b'D');
+    if debit.0 && debit.1 == 1 && debit.2
+        && !retry.0 && retry.1 == 1 && retry.2
+        && !junk.0 && junk.1 == 1 && junk.2
+        && settle.0 && settle.1 == 1 && !settle.2
+        && !duplicate.0 && duplicate.1 == 1 && !duplicate.2
+        && !empty.0 && empty.1 == 0 && !empty.2
+    { 0 } else { 1 }
+}
+
+#[test]
+fn decimal_bytes_are_exact() -> u8 {
+    if explicit_zero(b"0") && explicit_zero(b"0.0") && explicit_zero(b"0.0000000000")
+        && !explicit_zero(b"") && !explicit_zero(b"0.") && !explicit_zero(b"-0")
+        && !explicit_zero(b"1e-999") && !explicit_zero(b"0.0000000001")
+        && !explicit_zero(b"0.00 ") && !explicit_zero(b"00")
+    { 0 } else { 1 }
+}
+
+#[test]
+fn cost_details_must_be_complete() -> u8 {
+    if itemized(false, false, false) && itemized(true, true, true)
+        && !itemized(true, true, false) && !itemized(true, false, true)
+        && !itemized(true, false, false)
+    { 0 } else { 1 }
+}
+
+#[test]
+fn no_wrapping_or_excess_tokens() -> u8 {
+    let top: u64 = 18446744073709551615;
+    if balanced(top - 1, 1, top, 1, 0, 1)
+        && !balanced(top, 1, 0, 1, 0, 0) && !balanced(1, top, 0, 1, 0, 0)
+        && !balanced(4, 2, 6, 1, 0, 0) && !balanced(4, 2, 6, 2, 5, 0)
+        && !balanced(4, 2, 6, 2, 0, 3) && !balanced(4, 2, 7, 2, 0, 0)
+    { 0 } else { 1 }
+}
+
+#[test]
+fn only_complete_verified_answers() -> u8 {
+    if release(b"0.00", true, false, true, true)
+        && !release(b"0.01", true, false, true, true)
+        && !release(b"0", false, false, true, true)
+        && !release(b"0", true, true, true, true)
+        && !release(b"0", true, false, false, true)
+        && !release(b"0", true, false, true, false)
+    { 0 } else { 1 }
+}
+
+#[test]
+fn tool_use_and_private_dependencies_stay_local() -> u8 {
+    if shareable(true, false) && !shareable(false, false) && !shareable(true, true)
+        && cloud_allowed(true, true, false, false)
+        && !cloud_allowed(false, true, false, false)
+        && !cloud_allowed(true, false, false, false)
+        && !cloud_allowed(true, true, true, false)
+        && !cloud_allowed(true, true, false, true)
+    { 0 } else { 1 }
+}
+
+#[test]
+fn restart_reconstructs_unfinished_attempts() -> u8 {
+    let live = replay(3, b"DZ....");
+    let interrupted = replay(3, b"DZD...");
+    let exhausted = replay(2, b"DZDZ");
+    let bad = replay(3, b"DZ..DZ");
+    let overspent = replay(1, b"DZDZ");
+    let (retry, left) = reserve(interrupted.1, 4, true, true, interrupted.2);
+    if live.0 && live.1 == 2 && !live.2
+        && interrupted.0 && interrupted.1 == 1 && interrupted.2
+        && !retry && left == 1
+        && exhausted.0 && exhausted.1 == 0 && !exhausted.2
+        && !bad.0 && !overspent.0
+    { 0 } else { 1 }
+}
+
+// Exercise full storage capacity without the comparison adapter's frame limit.
+#[test]
+fn every_prefix_and_damaged_position_of_a_full_journal() -> u8 {
+    let mut events = [b'.'; 512];
+    let empty = replay(256, &events);
+    if !empty.0 || empty.1 != 256 || empty.2 {
+        return 1;
+    }
+    let mut i = 0usize;
+    while i < 512 {
+        events[i] = b'?';
+        if replay(256, &events).0 {
+            return 2;
+        }
+        let pending = i % 2 == 0;
+        events[i] = if pending { b'D' } else { b'Z' };
+        let (valid, remaining, open) = replay(256, &events);
+        if !valid || remaining as usize != (511 - i) / 2 || open != pending {
+            return 3;
+        }
+        i += 1;
+    }
+    0
+}
+
+#[test]
+fn disconnected_lanes_share_only_the_initial_budget() -> u8 {
+    let a = super::allocate(5, 2);
+    let b = super::allocate(a.1, 3);
+    let c = super::allocate(b.1, 1);
+    let interrupted = replay(2, b"D...");
+    let other = replay(3, b"DZDZ..");
+    if a.0 && b.0 && !c.0 && c.1 == 0 && interrupted.0 && interrupted.2
+        && interrupted.1 == 1 && other.0 && !other.2 && other.1 == 1
+        && !super::allocate(1, 0).0 && !super::allocate(257, 257).0
+        && super::allocate(256, 256).0
+    { 0 } else { 1 }
+}
+
+#[test]
+fn planning_never_opens_an_expired_or_stale_dispatch() -> u8 {
+    let fresh = super::current(1, 1, true);
+    let changed = super::current(1, 2, true);
+    let expired = super::active(42, 42, true);
+    let valid = super::active(41, 42, true);
+    if super::horizon(30, 29) == 4 && super::horizon(1, 5) == 1
+        && super::horizon(2, 0) == 0 && super::horizon(3, 2) == 2
+        && !super::current(0, 0, true) && !super::current(1, 1, false)
+        && !super::active(0, 1, false)
+        && super::authorize(1, 1, true, true, false, fresh, valid).0
+        && !super::authorize(1, 1, true, true, false, changed, valid).0
+        && !super::authorize(1, 1, true, true, false, fresh, expired).0
+        && !super::authorize(1, 1, true, false, false, fresh, valid).0
+    { 0 } else { 1 }
+}
+
+#[test]
+fn only_bound_local_refusals_restore_an_hk_reservation() -> u8 {
+    if super::local_refusal(true, true, true, false)
+        && !super::local_refusal(false, true, true, false)
+        && !super::local_refusal(true, false, true, false)
+        && !super::local_refusal(true, true, false, false)
+        && !super::local_refusal(true, true, true, true)
+    { 0 } else { 1 }
+}
+
+#[test]
+fn quality_does_not_grant_access() -> u8 {
+    let top = 4294967295u32;
+    if super::quality_tier(3, 3) == 1 && super::quality_tier(2, 4) == 1
+        && super::quality_tier(3, 4) == 2 && super::quality_tier(1, 4) == 0
+        && super::quality_tier(top, top) == 2 && super::quality_tier(top, 0) == 1
+        && !super::eligible_route(true, false, true, true, true)
+        && !super::eligible_route(false, true, true, false, true)
+        && !super::eligible_route(true, true, false, true, true)
+        && !super::eligible_route(true, true, true, true, false)
+        && super::eligible_route(false, false, true, true, true)
+    { 0 } else { 1 }
+}

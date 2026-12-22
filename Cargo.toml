@@ -1,0 +1,24 @@
+[package]
+name = "rattleroute"
+version = "0.1.0-alpha.1"
+edition = "2021"
+rust-version = "1.89"
+description = "Loopback gateway for OpenRouter with durable request limits and optional Rattle checks"
+repository = "https://github.com/jdot-dev/rattleroute"
+publish = false
+license = "MIT"
+
+[[bin]]
+name = "rr"
+path = "src/main.rs"
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["json", "tokio", "http1"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1.0.157", features = ["raw_value"] }
+tempfile = "3"
+subtle = "2.6"
+sha2 = "0.10"
+rand = "0.8"
+tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }

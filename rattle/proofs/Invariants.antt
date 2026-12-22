@@ -1,0 +1,16 @@
+from RattleGenerated.Prelude use ThisTarget, false, ◌≡◌
+mod invariants ⦃this_target : ThisTarget⦄ where
+from Rattle.hk_reservation.crate.given use explicit_zero-given, replay-given
+from Rattle.hk_reservation.specs use scan, zero_tail, zero_spelling
+
+abbrev pub explicit_zero {𝓁} : explicit_zero-given {𝓁, _}
+explicit_zero = record {
+  loop-digit = λ now. zero_tail now.digit-iterator ≡ zero_spelling now.text.now;
+}
+
+abbrev pub replay {𝓁} : replay-given {𝓁, _}
+replay = record {
+  loop-event = λ now.
+      scan now.remaining now.pending now.padding now.event-iterator
+        ≡ scan now.limit false false now.events.now;
+}

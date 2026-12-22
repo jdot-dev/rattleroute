@@ -1,0 +1,4 @@
+module(name = "hk_policy")
+
+# Supply the pinned compiler checkout with --override_module=rattle=/path/to/rattle/rattle.
+bazel_dep(name = "rattle")

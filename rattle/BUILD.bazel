@@ -1,0 +1,12 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "hk_reservation",
+    visibility = ["//shadow:__pkg__"],
+)
+
+rattle_test(
+    name = "boundary_test",
+    size = "small",
+    crate = ":hk_reservation",
+)

@@ -1,0 +1,94 @@
+//! Shared test adapter, compiled once against each policy implementation.
+//! Byte 0 selects the operation. Byte 1 holds flags, 2 the price length and
+//! 3 the event or replay limit. Text starts at 4. Integers occupy 8-byte slots.
+use hk_reservation as policy;
+
+fn word(bytes: &[u8]) -> u64 {
+    let &[a, b, c, d, e, f, g, h] = bytes else {
+        return 0;
+    };
+    u64::from_le_bytes([a, b, c, d, e, f, g, h])
+}
+
+pub fn decide(frame: &[u8; 64]) -> Option<[u8; 6]> {
+    let a = frame[1] & 1 != 0;
+    let b = frame[1] & 2 != 0;
+    let c = frame[1] & 4 != 0;
+    let d = frame[1] & 8 != 0;
+    let e = frame[1] & 16 != 0;
+    let len = frame[2] as usize;
+    if len > 60 {
+        return None;
+    }
+    let text = &frame[4..4 + len];
+    let first = word(&frame[8..16]);
+    let second = word(&frame[16..24]);
+    let (accepted, left, pending) = match frame[0] {
+        b'R' => {
+            if first > u32::MAX as u64 || second > u32::MAX as u64 {
+                return None;
+            }
+            let (ok, remaining) = policy::reserve(first as u32, second as u32, a, b, c);
+            (ok, remaining, false)
+        }
+        b'S' => {
+            if first > u32::MAX as u64 {
+                return None;
+            }
+            policy::step(first as u32, a, frame[3])
+        }
+        b'J' => policy::replay(frame[3] as u32, text),
+        b'Z' => (policy::explicit_zero(text), 0, false),
+        b'I' => (policy::itemized(a, b, c), 0, false),
+        b'B' => {
+            let limit = word(&frame[32..40]);
+            if limit > u32::MAX as u64 {
+                return None;
+            }
+            let ok = policy::balanced(
+                first,
+                second,
+                word(&frame[24..32]),
+                limit as u32,
+                word(&frame[40..48]),
+                word(&frame[48..56]),
+            );
+            (ok, 0, false)
+        }
+        b'L' => (policy::release(text, a, b, c, d), 0, false),
+        b'P' => (policy::shareable(a, b), 0, false),
+        b'C' => (policy::cloud_allowed(a, b, c, d), 0, false),
+        b'T' => (policy::active(first, second, a), 0, false),
+        b'E' => (policy::eligible_route(a, b, c, d, e), 0, false),
+        b'F' => (policy::local_refusal(a, b, c, d), 0, false),
+        b'A' | b'H' | b'O' | b'G' | b'Q' => {
+            if first > u32::MAX as u64 || second > u32::MAX as u64 {
+                return None;
+            }
+            let x = first as u32;
+            let y = second as u32;
+            match frame[0] {
+                b'A' => {
+                    let (ok, left) = policy::allocate(x, y);
+                    (ok, left, false)
+                }
+                b'H' => {
+                    let n = policy::horizon(x, y);
+                    (n > 0, n, false)
+                }
+                b'O' => (policy::current(x, y, a), 0, false),
+                b'G' => {
+                    let (ok, left) = policy::authorize(x, y, a, b, c, d, e);
+                    (ok, left, false)
+                }
+                _ => {
+                    let tier = policy::quality_tier(x, y);
+                    (tier == 2, tier, false)
+                }
+            }
+        }
+        _ => return None,
+    };
+    let [w, x, y, z] = left.to_le_bytes();
+    Some([accepted as u8, w, x, y, z, pending as u8])
+}

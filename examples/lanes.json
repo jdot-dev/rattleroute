@@ -1,0 +1,23 @@
+{
+  "limit": 4,
+  "lanes": [
+    {
+      "model": "example/model-a:free",
+      "requests": 2,
+      "port": 20138,
+      "ledger": "/replace/with/private/path/ledger-A",
+      "lease": "/replace/with/private/path/grant-A.json",
+      "client_env": "RR_A_CLIENT",
+      "provider_env": "RR_OPENROUTER_KEY"
+    },
+    {
+      "model": "example/model-b:free",
+      "requests": 2,
+      "port": 20139,
+      "ledger": "/replace/with/private/path/ledger-B",
+      "lease": "/replace/with/private/path/grant-B.json",
+      "client_env": "RR_B_CLIENT",
+      "provider_env": "RR_OPENROUTER_KEY"
+    }
+  ]
+}
