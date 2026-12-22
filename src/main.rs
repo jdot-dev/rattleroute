@@ -53,7 +53,7 @@ const HELP: &str = "RattleRoute  |  A local gateway for zero-price OpenRouter re
 Usage: rr <command>
 
   demo               Simulate a missing receipt offline, with a temporary ledger
-  ask [--json]       Read one prompt from stdin and send it to a local rr listener
+  ask [options]      Send stdin with optional --system-file PATH and --json output
   init               Create a private ledger once
   status [--json]    Inspect the ledger while the server is stopped
   serve              Listen on 127.0.0.1 (RR_PORT defaults to 20138)
@@ -482,8 +482,8 @@ async fn run() -> Result<(), &'static str> {
             return Ok(());
         }
         (Some(arg), None) if arg == "demo" => return demo::run(),
-        (Some(arg), flag) if arg == "ask" && args.next().is_none() => {
-            return ask::run(flag.as_deref()).await;
+        (Some(arg), flag) if arg == "ask" => {
+            return ask::run(flag.into_iter().chain(args)).await;
         }
         (Some(arg), None) if arg == "serve" => Action::Serve,
         (Some(arg), None) if arg == "init" => Action::Init,

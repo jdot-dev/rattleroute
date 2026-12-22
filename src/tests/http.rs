@@ -169,7 +169,7 @@ async fn check(request: reqwest::RequestBuilder, status: u16) -> Value {
 async fn ask_obeys_the_same_ledger_without_a_planning_ticket() {
     let f = Fixture::new().await;
     let port = f.root.rsplit_once(':').unwrap().1.parse().unwrap();
-    let ask = |key| ask::send(port, key, MODEL, 32, "hello");
+    let ask = |key| ask::send(port, key, MODEL, 32, None, "hello");
     assert!(ask(PROVIDER).await.is_err());
     assert_eq!(f.catalogs(), 0);
     assert_eq!(f.posts().await, 0);
@@ -444,7 +444,7 @@ async fn positive_rate_limit_is_separate_from_dispatch_budget() {
 }
 
 #[tokio::test]
-#[ignore = "set HK_TEST_BINARY to a trusted HK build with --gateway-model"]
+#[ignore = "set HK_TEST_BINARY to a trusted HK build with evidence checks and --repair-once"]
 async fn hk_generated_plan_and_ask_share_the_listener_budget() {
     let hk = env::var_os("HK_TEST_BINARY").expect("HK_TEST_BINARY missing");
     assert!(Path::new(&hk).is_absolute());
@@ -455,8 +455,21 @@ async fn hk_generated_plan_and_ask_share_the_listener_budget() {
     })
     .await;
     let port = f.root.rsplit_once(':').unwrap().1;
-    let ask = || ask::send(port.parse().unwrap(), CLIENT, MODEL, 32, "hello");
+    let ask = || {
+        ask::send(
+            port.parse().unwrap(),
+            CLIENT,
+            MODEL,
+            32,
+            Some("One line."),
+            "hello",
+        )
+    };
     ask().await.unwrap();
+    assert_eq!(
+        f.mock.0.posts.lock().await[0]["messages"],
+        json!([{"role":"system","content":"One line."},{"role":"user","content":"hello"}])
+    );
     assert_eq!(f.gateway.ledger.lock().await.remaining(), 1);
 
     let command = || {
@@ -483,13 +496,29 @@ async fn hk_generated_plan_and_ask_share_the_listener_budget() {
         .await
         .unwrap();
     assert!(init.status.success(), "{init:?}");
-    f.mock.0.reply.lock().await.1["choices"][0]["message"]["content"] =
-        json!("Immediate retries can overload the queue.");
+    // A supported finding passes the evidence check and needs no correction.
+    let review = json!({
+        "verdict": "FAIL",
+        "summary": "Immediate retries can overload the queue.",
+        "actual": "Failures trigger unlimited retries.",
+        "expected": "Bound the attempts during an outage.",
+        "verify": "Simulate a permanent outage and count attempts per job.",
+        "evidence": [{"path":"retry.txt", "line":1, "quote":"immediately, forever"}]
+    });
+    f.mock.0.reply.lock().await.1["choices"][0]["message"]["content"] = review.to_string().into();
     let result = timeout(
         Duration::from_secs(20),
         command()
             .env("RR_CLIENT_KEY", CLIENT)
-            .args(["run", "plan", "--allow-cloud", "--out", "run", "--json"])
+            .args([
+                "run",
+                "plan",
+                "--allow-cloud",
+                "--repair-once",
+                "--out",
+                "run",
+                "--json",
+            ])
             .output(),
     )
     .await
@@ -498,6 +527,11 @@ async fn hk_generated_plan_and_ask_share_the_listener_budget() {
     assert!(result.status.success(), "{result:?}");
     let report: Value = serde_json::from_slice(&result.stdout).unwrap();
     assert_eq!(report["counts"]["done"], 1);
+    assert_eq!(report["counts"]["findings"], 1);
+    assert_eq!(report["counts"]["corrections"], 0);
+    assert_eq!(report["tasks"][0]["check_scope"], "evidence");
+    assert_eq!(report["tasks"][0]["verdict"], "FAIL");
+    assert_eq!(report["tasks"][0]["accepted"], true);
     assert_eq!(report["providers"][0]["verified_zero"], 1);
     assert_eq!(report["providers"][0]["remaining"], 3);
     assert_eq!(f.gateway.ledger.lock().await.remaining(), 0);

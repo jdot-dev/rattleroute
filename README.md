@@ -39,6 +39,8 @@ With a [configured listener](docs/operations.md#serve-one-model) running, set `R
 printf '%s\n' 'What is 18 plus 24? Reply in digits.' | ./target/debug/rr ask
 ```
 
+To [reuse instructions](docs/operations.md#send-one-live-request), run `./target/debug/rr ask --system-file review.md < diff.txt`. Check that both files are safe to share with OpenRouter.
+
 The client needs no provider key or ledger access. Other clients can use the same [HTTP contract](docs/operations.md#client-contract), including [HK](docs/hk.md).
 
 ## What a request goes through

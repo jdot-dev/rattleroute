@@ -45,7 +45,15 @@ In a separate terminal, supply `RR_CLIENT_KEY`, `RR_MODEL` and the matching `RR_
 printf '%s\n' 'What is 18 plus 24? Reply in digits.' | ./target/debug/rr ask --json
 ```
 
-`rr ask` reads a UTF-8 prompt from stdin and sends one POST to the loopback listener. The entire encoded request must fit in 128 KiB. `RR_MAX_TOKENS` defaults to 384 and accepts 1–4096. The client checks the settlement stage, model, usage and cost before printing. Omit `--json` for plain text. Model output remains untrusted.
+`rr ask` sends stdin as one user message in a single POST to the loopback listener. To reuse instructions, add `--system-file PATH`. The file becomes the first message with role `system`. Stdin follows with role `user`. The listener may forward both texts to OpenRouter and its selected provider.
+
+```sh
+./target/debug/rr ask --system-file review.md --json < diff.txt
+```
+
+Use a regular file for the instructions. The client rejects symlinks. Both inputs must contain nonblank UTF-8 text. The client preserves whitespace and rejects the request locally if the complete JSON, including escaping, exceeds 128 KiB.
+
+`RR_MAX_TOKENS` defaults to 384 and accepts 1–4096. The client checks the settlement stage, model, usage and cost before printing. Omit `--json` for plain text. Model output remains untrusted.
 
 An error leaves stdout empty unless the output stream itself failed. The client never retries. For uncertain outcomes, [inspect the ledger](#when-a-request-fails). For a minimal HTTP example using only the Python standard library, see [ask.py](../examples/ask.py).
 
