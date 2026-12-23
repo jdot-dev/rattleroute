@@ -13,14 +13,15 @@ use std::{
     time::Duration,
 };
 
-const HELP: &str = "Usage: rr ask [--system-file PATH] [--json] < prompt.txt
+const HELP: &str = "Usage: rr ask [--route ID] [--system-file PATH] [--json] < prompt.txt
 
 Read the user message from stdin. Optionally send a system message first
-from a regular file. Both inputs must be nonempty UTF-8 cleared for OpenRouter.
+from a regular file. Use nonempty UTF-8 cleared for all target providers.
 The complete JSON request must fit in 128 KiB.
-Set RR_MODEL to vendor/model:free and supply only the listener's RR_CLIENT_KEY.
-RR_PORT defaults to 20138 and RR_MAX_TOKENS to 384 (1..4096).
-Use --json for the checked answer and usage. Requests are never retried.";
+Supply the listener's RR_CLIENT_KEY and optionally RR_MAX_TOKENS (default 384).
+By default set RR_MODEL to vendor/model:free for checked OpenRouter on RR_PORT
+20138. With --route ID use a named route on RR_PORT 20139. A named route can
+contact several providers and incur charges. Use --json for routing and usage.";
 const UNCERTAIN: &str = "no verified settlement. Check the gateway ledger before retrying";
 
 pub(super) struct Settings {
@@ -28,17 +29,26 @@ pub(super) struct Settings {
     key: String,
     port: u16,
     tokens: u32,
+    routed: bool,
 }
 
 impl Settings {
-    pub(super) fn load() -> Result<Self, &'static str> {
-        let model = env::var("RR_MODEL").map_err(|_| "RR_MODEL")?;
+    pub(super) fn load(route: Option<String>) -> Result<Self, &'static str> {
+        let routed = route.is_some();
+        let model = match route {
+            Some(id) if crate::routes::valid_id(&id) => id,
+            Some(_) => return Err("invalid route ID"),
+            None => {
+                let model = env::var("RR_MODEL").map_err(|_| "RR_MODEL")?;
+                validate_model(&model)?;
+                model
+            }
+        };
         let key = env::var("RR_CLIENT_KEY").map_err(|_| "RR_CLIENT_KEY")?;
-        let port = number("RR_PORT", DEFAULT_PORT)?;
+        let port = number("RR_PORT", if routed { 20139 } else { DEFAULT_PORT })?;
         let tokens = number("RR_MAX_TOKENS", 384_u32)?;
-        validate_model(&model)?;
         validate_key(&key)?;
-        if port == 0 || !(1..=4096).contains(&tokens) {
+        if port == 0 || tokens == 0 || tokens > if routed { 65536 } else { 4096 } {
             return Err("invalid RR_PORT or RR_MAX_TOKENS");
         }
         Ok(Self {
@@ -46,6 +56,7 @@ impl Settings {
             key,
             port,
             tokens,
+            routed,
         })
     }
 
@@ -54,6 +65,9 @@ impl Settings {
         system: Option<&str>,
         prompt: &str,
     ) -> Result<Value, &'static str> {
+        if self.routed {
+            return self.route(system, prompt).await;
+        }
         send(
             self.port,
             &self.key,
@@ -103,9 +117,13 @@ fn read_system(path: &Path) -> Result<String, &'static str> {
 
 pub(super) async fn run(mut args: impl Iterator<Item = OsString>) -> Result<(), &'static str> {
     let mut as_json = false;
+    let mut route = None;
     let mut system_file = None;
     while let Some(flag) = args.next() {
         match flag.to_str() {
+            Some("--route") if route.is_none() => {
+                route = Some(args.next().and_then(|s| s.into_string().ok()).ok_or(HELP)?);
+            }
             Some("--json") if !as_json => as_json = true,
             Some("--system-file") if system_file.is_none() => {
                 let file = args.next().ok_or(HELP)?;
@@ -114,18 +132,23 @@ pub(super) async fn run(mut args: impl Iterator<Item = OsString>) -> Result<(), 
                 }
                 system_file = Some(PathBuf::from(file));
             }
-            Some("--help" | "-h") if !as_json && system_file.is_none() && args.next().is_none() => {
+            Some("--help" | "-h")
+                if !as_json
+                    && route.is_none()
+                    && system_file.is_none()
+                    && args.next().is_none() =>
+            {
                 println!("{HELP}");
                 return Ok(());
             }
             _ => return Err(HELP),
         }
     }
-    let settings = Settings::load()?;
+    let settings = Settings::load(route)?;
     let system = system_file.as_deref().map(read_system).transpose()?;
     let input = io::stdin();
     if input.is_terminal() {
-        eprintln!("Enter a prompt cleared for OpenRouter. Finish with Ctrl-D.");
+        eprintln!("Enter a prompt cleared for the configured providers. Finish with Ctrl-D.");
     }
     let mut prompt = String::new();
     input
@@ -152,7 +175,8 @@ pub(super) async fn run(mut args: impl Iterator<Item = OsString>) -> Result<(), 
             })
             .collect()
     };
-    writeln!(io::stdout().lock(), "{text}").map_err(|_| "settled, but could not write the answer")
+    writeln!(io::stdout().lock(), "{text}")
+        .map_err(|_| "received a reply, but could not write the answer")
 }
 
 pub(super) async fn send(
@@ -163,6 +187,18 @@ pub(super) async fn send(
     system: Option<&str>,
     prompt: &str,
 ) -> Result<Value, &'static str> {
+    let messages = messages(system, prompt)?;
+    let body = json!({
+        "model": format!("openrouter/{model}"),
+        "messages": messages,
+        "max_tokens": tokens, "stream": false, "usage": {"include":true},
+        "provider": {"allow_fallbacks":false, "max_price":{"request":0,"prompt":0,"completion":0}}
+    });
+    let response = post(port, key, body, 75, UNCERTAIN).await?;
+    verified(response, model, tokens).await
+}
+
+fn messages(system: Option<&str>, prompt: &str) -> Result<Vec<Value>, &'static str> {
     if prompt.trim().is_empty() {
         return Err("expected a nonempty prompt");
     }
@@ -174,19 +210,23 @@ pub(super) async fn send(
         messages.push(json!({"role":"system", "content":content}));
     }
     messages.push(json!({"role":"user", "content":prompt}));
-    let body = json!({
-        "model": format!("openrouter/{model}"),
-        "messages": messages,
-        "max_tokens": tokens, "stream": false, "usage": {"include":true},
-        "provider": {"allow_fallbacks":false, "max_price":{"request":0,"prompt":0,"completion":0}}
-    })
-    .to_string();
+    Ok(messages)
+}
+
+async fn post(
+    port: u16,
+    key: &str,
+    body: Value,
+    seconds: u64,
+    uncertain: &'static str,
+) -> Result<reqwest::Response, &'static str> {
+    let body = body.to_string();
     if body.len() > BODY_LIMIT {
         return Err("encoded request exceeds 128 KiB");
     }
-    let response = client(false)?
+    client(false)?
         .post(format!("http://127.0.0.1:{port}/v1/chat/completions"))
-        .timeout(Duration::from_secs(75))
+        .timeout(Duration::from_secs(seconds))
         .bearer_auth(key)
         .header("content-type", "application/json")
         .body(body)
@@ -196,9 +236,16 @@ pub(super) async fn send(
             if e.is_connect() {
                 "cannot connect to the local rr listener"
             } else {
-                UNCERTAIN
+                uncertain
             }
-        })?;
+        })
+}
+
+async fn verified(
+    response: reqwest::Response,
+    model: &str,
+    tokens: u32,
+) -> Result<Value, &'static str> {
     let mut stages = response.headers().get_all("x-hk-stage").iter();
     let stage = stages.next().and_then(|value| value.to_str().ok());
     if stages.next().is_some() {
@@ -216,4 +263,34 @@ pub(super) async fn send(
         .await
         .ok_or(UNCERTAIN)?;
     wire::verified_reply(&bytes, model, tokens).ok_or(UNCERTAIN)
+}
+
+impl Settings {
+    async fn route(&self, system: Option<&str>, prompt: &str) -> Result<Value, &'static str> {
+        const UNKNOWN: &str = "no confirmed reply. Check route state before retrying";
+        let body = json!({"model":self.model,"messages":messages(system,prompt)?,"max_tokens":self.tokens,"stream":false});
+        let response = post(self.port, &self.key, body, 500, UNKNOWN).await?;
+        let mut stages = response.headers().get_all("x-rr-stage").iter();
+        let stage = stages.next().and_then(|v| v.to_str().ok());
+        if stages.next().is_some() {
+            return Err(UNKNOWN);
+        }
+        match (response.status().as_u16(), stage) {
+            (200, Some("completed")) => (),
+            (401, Some("refused")) => return Err("listener refused RR_CLIENT_KEY"),
+            (404, Some("refused")) => return Err("unknown route ID"),
+            (400..=599, Some("refused")) => return Err("request refused. Check rr routes status"),
+            _ => return Err(UNKNOWN),
+        }
+        let bytes = read_limited(response, ANSWER_LIMIT).await.ok_or(UNKNOWN)?;
+        let answer: Value = serde_json::from_slice(&bytes).map_err(|_| UNKNOWN)?;
+        if answer["rr"]["route"] != self.model
+            || answer["choices"][0]["message"]["content"]
+                .as_str()
+                .is_none()
+        {
+            return Err(UNKNOWN);
+        }
+        Ok(answer)
+    }
 }

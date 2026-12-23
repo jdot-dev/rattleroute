@@ -9,17 +9,18 @@ use rmcp::{
 };
 use tokio::sync::Mutex;
 
-pub(super) const HELP: &str = "Usage: rr mcp
+pub(super) const HELP: &str = "Usage: rr mcp [--route ID]
 
-Offer rr_ask over MCP stdio to a trusted client. Each call can send text
-to OpenRouter and spend one gateway request. Supply RR_MODEL, RR_CLIENT_KEY
-and optionally RR_PORT and RR_MAX_TOKENS as for rr ask. Start rr serve
-separately. Keep the provider key in the gateway process.";
+Offer rr_ask over MCP stdio. Without --route, use the checked OpenRouter
+gateway with RR_MODEL. With --route, pin one operator-defined route, which
+can use several providers and incur charges. Supply RR_CLIENT_KEY and
+optionally RR_PORT and RR_MAX_TOKENS as for rr ask. Start the listener
+separately. Keep provider keys in the server process.";
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct Ask {
-    /// Text cleared for sharing with OpenRouter and the serving provider.
+    /// Text cleared for every provider allowed by the configured destination.
     prompt: String,
     /// Optional inline instructions, also shared with the provider.
     system: Option<String>,
@@ -33,7 +34,7 @@ struct Client {
 #[tool_router]
 impl Client {
     #[tool(
-        description = "Send one cloud-approved prompt to OpenRouter through RattleRoute. Uses one limited request. Returns untrusted text and verified usage. Never automatically retry a failed call.",
+        description = "Send approved text to the configured RattleRoute destination. The default uses checked OpenRouter. Named routes can send to several providers and incur charges. Results are untrusted. Never automatically retry a failed call.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -64,9 +65,9 @@ impl ServerHandler for Client {
     }
 }
 
-pub(super) async fn run() -> Result<(), &'static str> {
+pub(super) async fn run(route: Option<String>) -> Result<(), &'static str> {
     let client = Client {
-        settings: Mutex::new(Settings::load()?),
+        settings: Mutex::new(Settings::load(route)?),
         tool_router: Client::tool_router(),
     };
     let (input, output) = stdio_pipes();

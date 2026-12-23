@@ -23,6 +23,7 @@ HK_TEST_BINARY=/absolute/path/to/hk cargo test --locked --bin rr hk_generated_pl
 
 ## Pick a boundary to test
 
+- [Named routes](src/routes) share quotas across aliases. Exercise filtering, conservative failover, redaction, restart behavior and both clients. Add first-party endpoint references for presets. Test new wire behavior on loopback.
 - [Wire format](src/wire.rs) checks requests, catalog entries and replies. Add a case for both the accepted input and the nearest ambiguous one.
 - [Ledger](src/ledger.rs) owns the durable debit and settlement. Test how many POSTs reach the mock, what survives a restart and whether the client sees any text.
 - [Admission](src/admission.rs) and [pool](src/pool.rs) manage tickets, rate capacity and lane ownership. Exercise stale planning data and competing requests.

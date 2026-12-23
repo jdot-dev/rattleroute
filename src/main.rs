@@ -1,4 +1,4 @@
-//! RattleRoute gates a loopback client's requests to a single OpenRouter model.
+//! Loopback inference router and strict, single-model OpenRouter gateway.
 mod admission;
 mod ask;
 mod checker;
@@ -8,6 +8,7 @@ mod ledger;
 mod mcp;
 mod policy;
 mod pool;
+mod routes;
 mod wire;
 
 #[cfg(test)]
@@ -49,13 +50,14 @@ const RPM: usize = 30;
 const BODY_LIMIT: usize = 128 * 1024;
 const CATALOG_LIMIT: usize = 12 * 1024 * 1024;
 const ANSWER_LIMIT: usize = 4 * 1024 * 1024;
-const HELP: &str = "RattleRoute  |  A local gateway for zero-price OpenRouter requests
+const HELP: &str = "RattleRoute  |  Local inference routing and checked OpenRouter requests
 
 Usage: rr <command>
 
+  routes --help      Configure, inspect and serve multi-provider routes
   demo               Simulate a missing receipt offline, with a temporary ledger
   ask [options]      Send stdin with optional --system-file PATH and --json output
-  mcp                Offer rr_ask over stdio using the same client settings as ask
+  mcp [--route ID]   Offer rr_ask over stdio using the same client settings as ask
   init               Create a private ledger once
   status [--json]    Inspect the ledger while the server is stopped
   serve              Listen on 127.0.0.1 (RR_PORT defaults to 20138)
@@ -483,11 +485,24 @@ async fn run() -> Result<(), &'static str> {
             println!("rr {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
+        (Some(arg), flag) if arg == "routes" => {
+            return routes::run(flag.into_iter().chain(args)).await;
+        }
         (Some(arg), None) if arg == "demo" => return demo::run(),
         (Some(arg), flag) if arg == "ask" => {
             return ask::run(flag.into_iter().chain(args)).await;
         }
-        (Some(arg), None) if arg == "mcp" => return mcp::run().await,
+        (Some(arg), None) if arg == "mcp" => return mcp::run(None).await,
+        (Some(arg), Some(flag)) if arg == "mcp" && flag == "--route" => {
+            let id = args
+                .next()
+                .and_then(|s| s.into_string().ok())
+                .ok_or(mcp::HELP)?;
+            if args.next().is_some() {
+                return Err(mcp::HELP);
+            }
+            return mcp::run(Some(id)).await;
+        }
         (Some(arg), Some(flag))
             if arg == "mcp" && (flag == "--help" || flag == "-h") && args.next().is_none() =>
         {

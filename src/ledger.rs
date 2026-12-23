@@ -49,7 +49,7 @@ impl Pending<'_> {
 }
 
 #[cfg(unix)]
-fn private_dir(path: &Path) -> io::Result<&Path> {
+pub(super) fn private_dir(path: &Path) -> io::Result<&Path> {
     use std::os::unix::fs::MetadataExt;
     let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
     let dir = fs::symlink_metadata(parent)?;
@@ -65,7 +65,7 @@ fn private_dir(path: &Path) -> io::Result<&Path> {
 }
 
 #[cfg(unix)]
-fn check_file(path: &Path, open: Option<&File>) -> io::Result<()> {
+pub(super) fn check_file(path: &Path, open: Option<&File>) -> io::Result<()> {
     use std::os::unix::fs::MetadataExt;
     let dir = private_dir(path)?;
     let entry = fs::symlink_metadata(path)?;
@@ -87,12 +87,12 @@ fn check_file(path: &Path, open: Option<&File>) -> io::Result<()> {
 
 // Refuse to open a ledger when Unix ownership and mode checks are unavailable.
 #[cfg(not(unix))]
-fn private_dir(_: &Path) -> io::Result<&Path> {
+pub(super) fn private_dir(_: &Path) -> io::Result<&Path> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
 #[cfg(not(unix))]
-fn check_file(_: &Path, _: Option<&File>) -> io::Result<()> {
+pub(super) fn check_file(_: &Path, _: Option<&File>) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
 }
 

@@ -2,9 +2,17 @@
 
 [![CI](https://github.com/jdot-dev/rattleroute/actions/workflows/ci.yml/badge.svg)](https://github.com/jdot-dev/rattleroute/actions/workflows/ci.yml)
 
-**What happens if the gateway dies after your provider accepts a request?**
+**Give a chat client one model name and control where its prompts can go.**
 
-`rr` is a local Rust gateway for OpenRouter. It records an attempt on disk before sending a chat and checks the provider's model, token counts and zero cost before returning the answer. If the process dies between those steps, the next start sees an unfinished request and blocks further dispatch on that ledger.
+RattleRoute is a loopback inference gateway written in Rust. An operator can keep a route local, choose among cloud accounts or require a checked zero-cost OpenRouter receipt. Each attempt reaches disk before the request leaves. If a provider accepts a request and the gateway dies, the unfinished attempt survives the restart.
+
+| Goal | Start here |
+| --- | --- |
+| Route by model capabilities, remaining requests or latency | [Named routes](docs/routing.md) with `rr routes serve` |
+| Check an exact OpenRouter model, price and receipt | [Checked gateway](docs/operations.md) with `rr serve` |
+| Give an HK swarm a shared checked allowance | [HK walkthrough](docs/hk.md) with `rr serve` or `rr serve-pool` |
+
+Named routes support OpenAI-style Chat Completions and buffered Anthropic Messages. The [endpoint presets](src/routes/providers.rs) include links to vendor documentation. A preset supplies an address and protocol. Your account determines access, pricing and model availability.
 
 ## Try a crash recovery offline
 
@@ -31,7 +39,22 @@ The demo simulates the missing receipt. To see the failure with real processes, 
 cargo test --locked --bin rr kill_after_upstream_acceptance_cannot_repeat_a_dispatch
 ```
 
-## Ask without HK
+## Try named routes
+
+Generate a [starter manifest](examples/routes.json) and inspect it offline. The sample keeps its cloud route disabled. Replace the example model IDs and local address before serving.
+
+```sh
+umask 077
+d=$(mktemp -d)
+"$rr" routes providers
+"$rr" routes example "$d/attempts" > "$d/routes.json"
+"$rr" routes init "$d/routes.json"
+"$rr" routes explain "$d/routes.json" private --stream
+```
+
+The [routing guide](docs/routing.md) walks through a live local request, credentials, streaming, tool calls and recovery. After setup, clients can use `rr ask --route private`, `rr mcp --route private` or HTTP. Keep the state file across restarts.
+
+## Ask the checked gateway without HK
 
 With a [configured listener](docs/operations.md#serve-one-model) running, set `RR_MODEL` and `RR_CLIENT_KEY` in a separate client shell. This command sends one prompt to OpenRouter through the listener. Add `--json` to see the verified usage.
 
@@ -43,7 +66,7 @@ To [reuse instructions](docs/operations.md#send-one-live-request), run `./target
 
 The client needs no provider key or ledger access. An [MCP host](docs/operations.md#use-an-mcp-client) can launch `rr mcp` and call `rr_ask`. Scripts and [HK](docs/hk.md) can use the same [HTTP contract](docs/operations.md#client-contract).
 
-## What a request goes through
+## How a checked OpenRouter request works
 
 1. Authenticate the local client. Accept bounded, non-streaming text for one exact `:free` model per listener.
 2. Read a fresh catalog quote. Require zero prices, disable provider fallback and set explicit zero price caps.
@@ -56,7 +79,8 @@ The trade-off is availability. Even a lost reply to a successful request can sto
 
 | Goal | Guide |
 | --- | --- |
-| Start one listener, send a request and interpret the ledger | [Operations](docs/operations.md) and [Python client](examples/ask.py) |
+| Inspect routes, serve model aliases and recover pending attempts | [Routing](docs/routing.md) |
+| Start one checked listener, send a request and interpret the ledger | [Operations](docs/operations.md) and [Python client](examples/ask.py) |
 | Divide a budget among several listeners | [Pool configuration](docs/operations.md#run-a-pool) |
 | Use the gateway with an agent swarm | [HK walkthrough](docs/hk.md) |
 | Check the policy with a second implementation | [Rattle source, proofs and tests](rattle/README.md) |
@@ -65,7 +89,7 @@ The HTTP server, storage and default policy run in Rust. The optional native Rat
 
 ## Project status
 
-This is an alpha for a trusted local operator. The API accepts a narrow subset of chat completions. Streaming, tools, automatic model selection and paid fallbacks are unsupported.
+This is an alpha for a trusted local operator. Named routes can stream text, relay function calls and select eligible accounts. Cloud routes marked `unpriced` require explicit opt-in and can incur charges. The checked OpenRouter gateway keeps its narrower text-only contract and separate ledger.
 
 RattleRoute began as the `omni-hk` addition to a local fork of [omniroute-rs](https://github.com/ngnawfal/omniroute-rs). It builds independently and retains compatible headers for [HK](https://github.com/jdot-dev/hk). The [Rattle toolchain](https://github.com/anthropics/rattle) is a separate project.
 

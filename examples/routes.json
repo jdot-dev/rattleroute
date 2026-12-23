@@ -1,0 +1,61 @@
+{
+  "port": 20139,
+  "state": "/replace/with/private/directory/attempts",
+  "accounts": [
+    {
+      "id": "workstation",
+      "api": "local",
+      "base_url": "http://127.0.0.1:8080/v1",
+      "daily": 1000,
+      "rpm": 30
+    },
+    {
+      "id": "primary",
+      "provider": "groq",
+      "key_env": "RR_KEY_GROQ",
+      "daily": 20,
+      "rpm": 3
+    },
+    {
+      "id": "alternate",
+      "provider": "mistral",
+      "key_env": "RR_KEY_MISTRAL",
+      "daily": 10,
+      "rpm": 2
+    }
+  ],
+  "routes": [
+    {
+      "id": "private",
+      "access": "local",
+      "targets": [
+        {
+          "account": "workstation",
+          "model": "replace-with-local-model",
+          "max_tokens": 4096,
+          "stream": true
+        }
+      ]
+    },
+    {
+      "id": "cloud",
+      "access": "unpriced",
+      "max_attempts": 2,
+      "targets": [
+        {
+          "account": "primary",
+          "model": "replace-with-groq-model",
+          "max_tokens": 2048,
+          "stream": true,
+          "tools": true
+        },
+        {
+          "account": "alternate",
+          "model": "replace-with-mistral-model",
+          "max_tokens": 1024,
+          "priority": 1
+        }
+      ]
+    }
+  ]
+}

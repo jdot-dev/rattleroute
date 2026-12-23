@@ -1,4 +1,6 @@
-# Running RattleRoute
+# Running the checked OpenRouter gateway
+
+This guide covers `rr serve` and `rr serve-pool`. For local models, multiple providers, streaming or tool calling, use the [named route guide](routing.md).
 
 The examples use `rr=./target/debug/rr` from the [source build](../README.md#try-a-crash-recovery-offline). A lane is one listener with one model, one client key, one ledger and at most one request in flight.
 
