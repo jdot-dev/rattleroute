@@ -57,6 +57,25 @@ Use a regular file for the instructions. The client rejects symlinks. Both input
 
 An error leaves stdout empty unless the output stream itself failed. The client never retries. For uncertain outcomes, [inspect the ledger](#when-a-request-fails). For a minimal HTTP example using only the Python standard library, see [ask.py](../examples/ask.py).
 
+### Use an MCP client
+
+Start [one listener](#serve-one-model) first. In your MCP host, choose the stdio transport, set the command to the absolute path of `rr` and set the arguments to `["mcp"]`. Pass only the client settings from your environment.
+
+| Variable | Value |
+| --- | --- |
+| `RR_MODEL` | The listener’s exact `vendor/model:free` ID |
+| `RR_CLIENT_KEY` | The listener’s client secret, injected at launch |
+| `RR_PORT` | Optional, defaults to 20138 |
+| `RR_MAX_TOKENS` | Optional, defaults to 384 |
+
+The host discovers one tool, `rr_ask`. Listing tools makes no provider call. **Invoking the tool sends the supplied text to the gateway for cloud inference** and can spend one request. Review both fields before sending.
+
+```json
+{"prompt":"What is 18 plus 24?", "system":"Reply in digits."}
+```
+
+`system` is optional inline text. The caller cannot choose files, credentials, routes or limits. A successful call returns the same structured JSON as `rr ask --json`. Treat the answer as untrusted data. The client accepts one request at a time and never retries. Allow for the 75-second HTTP timeout. If the host disconnects or the outcome is unclear, [check the ledger](#when-a-request-fails) before trying again.
+
 ### Client contract
 
 Use exactly one `Authorization: Bearer …` header. Omit query strings and `Origin`. The process allows 30 authenticated attempts per rolling minute, including catalog checks. The rate window is in memory. It is separate from the persistent dispatch allowance.
@@ -65,6 +84,8 @@ Use exactly one `Authorization: Bearer …` header. Omit query strings and `Orig
 | --- | --- |
 | `GET /v1/models` | Checks the provider catalog, returns the exact model and an `hk` planning object. No chat debit. |
 | `POST /v1/chat/completions` | Checks a fresh quote even after a successful GET. A settled answer has `x-hk-stage: settled`. |
+
+The `hk` and `x-hk-stage` names are part of the wire format. Any client can use them without installing HK.
 
 Use [the sample request](../examples/ask.py) as the schema. Send JSON up to 128 KiB and prefix the model with `openrouter/`. Supply 1–64 nonempty text messages using `system`, `assistant` or `user`, ending with `user`. Set `max_tokens` to 1–4096. Optional `temperature` is between 0 and 2. Include the sample's `stream`, `provider` and `usage` fields exactly. Unknown request fields are rejected.
 

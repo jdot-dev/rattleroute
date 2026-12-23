@@ -5,6 +5,7 @@ mod checker;
 mod demo;
 mod lease;
 mod ledger;
+mod mcp;
 mod policy;
 mod pool;
 mod wire;
@@ -54,6 +55,7 @@ Usage: rr <command>
 
   demo               Simulate a missing receipt offline, with a temporary ledger
   ask [options]      Send stdin with optional --system-file PATH and --json output
+  mcp                Offer rr_ask over stdio using the same client settings as ask
   init               Create a private ledger once
   status [--json]    Inspect the ledger while the server is stopped
   serve              Listen on 127.0.0.1 (RR_PORT defaults to 20138)
@@ -484,6 +486,13 @@ async fn run() -> Result<(), &'static str> {
         (Some(arg), None) if arg == "demo" => return demo::run(),
         (Some(arg), flag) if arg == "ask" => {
             return ask::run(flag.into_iter().chain(args)).await;
+        }
+        (Some(arg), None) if arg == "mcp" => return mcp::run().await,
+        (Some(arg), Some(flag))
+            if arg == "mcp" && (flag == "--help" || flag == "-h") && args.next().is_none() =>
+        {
+            println!("{}", mcp::HELP);
+            return Ok(());
         }
         (Some(arg), None) if arg == "serve" => Action::Serve,
         (Some(arg), None) if arg == "init" => Action::Init,

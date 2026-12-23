@@ -19,13 +19,18 @@ use tokio::{io::AsyncWriteExt, net::TcpListener, process::Command, time::timeout
 const KEY: &str = "test-client-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
 fn client(port: u16) -> Command {
+    let mut cmd = configured(port);
+    cmd.arg("ask");
+    cmd
+}
+
+fn configured(port: u16) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_rr"));
     cmd.env_clear()
         .env("RR_MODEL", "vendor/sample:free")
         .env("RR_PORT", port.to_string())
         .env("RR_CLIENT_KEY", KEY)
         .env("RR_MAX_TOKENS", "12")
-        .arg("ask")
         .kill_on_drop(true);
     cmd
 }
@@ -231,4 +236,88 @@ async fn ask_emits_only_settled_answers_and_never_retries() {
         assert!(String::from_utf8_lossy(&out.stderr).contains("ledger"));
     }
     assert_eq!(calls.lock().unwrap().len(), 7);
+}
+
+#[tokio::test]
+async fn mcp_uses_only_the_listener_and_withholds_unsettled_content() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let (port, calls) = listener().await;
+    let mut child = configured(port)
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut send = async |message: Value| {
+        stdin
+            .write_all(format!("{message}\n").as_bytes())
+            .await
+            .unwrap();
+        if message.get("id").is_none() {
+            return Value::Null;
+        }
+        let line = timeout(Duration::from_secs(5), stdout.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(!line.contains(KEY));
+        let response: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(response["id"], message["id"]);
+        response
+    };
+    let hello = send(json!({"id":0,"jsonrpc":"2.0","method":"initialize","params":{
+        "protocolVersion":"2025-11-25","clientInfo":{"name":"fixture","version":"1"},"capabilities":{}
+    }})).await;
+    assert_eq!(hello["result"]["serverInfo"]["name"], "rattleroute");
+    send(json!({"jsonrpc":"2.0","method":"notifications/initialized"})).await;
+    let tools = send(json!({"id":1,"jsonrpc":"2.0","method":"tools/list"})).await;
+    let tools = tools["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0]["name"], "rr_ask");
+    assert_eq!(tools[0]["inputSchema"]["additionalProperties"], false);
+    let call = |id: u32, args: Value| {
+        json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
+        "params":{"name":"rr_ask","arguments":args}})
+    };
+    for (i, args) in [
+        json!({"prompt":"x","system_file":"private"}),
+        json!({"prompt":"x","model":"other"}),
+        json!({"prompt":"x","system":"  "}),
+        json!({"prompt":" "}),
+        json!({"prompt":"x".repeat(128 * 1024)}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let response = send(call(2 + i as u32, args)).await;
+        assert!(response.get("error").is_some() || response["result"]["isError"] == true);
+    }
+    assert!(calls.lock().unwrap().is_empty());
+    let ok = send(call(7, json!({"prompt":"hello","system":"one line"}))).await;
+    let answer = &ok["result"]["structuredContent"];
+    assert_eq!(answer["usage"]["total_tokens"], 6);
+    assert_eq!(
+        answer["choices"][0]["message"]["content"],
+        "ok\u{1b}[31m\nline"
+    );
+    assert_eq!(
+        calls.lock().unwrap()[0],
+        json!([
+            {"role":"system","content":"one line"},{"role":"user","content":"hello"}
+        ])
+    );
+    let refused = send(call(8, json!({"prompt":"paid"}))).await;
+    assert_eq!(refused["result"]["isError"], true);
+    assert!(!refused.to_string().contains("choices"));
+    assert_eq!(calls.lock().unwrap().len(), 2);
+    drop(stdin);
+    let out = timeout(Duration::from_secs(5), child.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(out.status.success() && out.stderr.is_empty());
 }

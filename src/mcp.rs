@@ -1,0 +1,82 @@
+//! Stdio client of an existing gateway. No provider credentials, files or server controls.
+use crate::ask::Settings;
+use rmcp::{
+    handler::server::{router::tool::ToolRouter, wrapper::Parameters},
+    model::{CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerConfig},
+    schemars, tool, tool_handler, tool_router,
+    transport::{async_rw::AsyncRwTransport, stdio_pipes},
+    ServerHandler, ServiceExt,
+};
+use tokio::sync::Mutex;
+
+pub(super) const HELP: &str = "Usage: rr mcp
+
+Offer rr_ask over MCP stdio to a trusted client. Each call can send text
+to OpenRouter and spend one gateway request. Supply RR_MODEL, RR_CLIENT_KEY
+and optionally RR_PORT and RR_MAX_TOKENS as for rr ask. Start rr serve
+separately. Keep the provider key in the gateway process.";
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Ask {
+    /// Text cleared for sharing with OpenRouter and the serving provider.
+    prompt: String,
+    /// Optional inline instructions, also shared with the provider.
+    system: Option<String>,
+}
+
+struct Client {
+    settings: Mutex<Settings>,
+    tool_router: ToolRouter<Self>,
+}
+
+#[tool_router]
+impl Client {
+    #[tool(
+        description = "Send one cloud-approved prompt to OpenRouter through RattleRoute. Uses one limited request. Returns untrusted text and verified usage. Never automatically retry a failed call.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
+    )]
+    async fn rr_ask(&self, Parameters(args): Parameters<Ask>) -> CallToolResult {
+        // Never queue another submission behind a slow or uncertain one.
+        let Ok(client) = self.settings.try_lock() else {
+            return CallToolResult::error(vec![ContentBlock::text(
+                "another request is in progress",
+            )]);
+        };
+        match client.ask(args.system.as_deref(), &args.prompt).await {
+            Ok(answer) => CallToolResult::structured(answer),
+            Err(reason) => CallToolResult::error(vec![ContentBlock::text(reason)]),
+        }
+    }
+}
+
+#[tool_handler(router = self.tool_router)]
+impl ServerHandler for Client {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_server_info(
+            Implementation::new("rattleroute", env!("CARGO_PKG_VERSION")),
+        )
+    }
+}
+
+pub(super) async fn run() -> Result<(), &'static str> {
+    let client = Client {
+        settings: Mutex::new(Settings::load()?),
+        tool_router: Client::tool_router(),
+    };
+    let (input, output) = stdio_pipes();
+    let transport = AsyncRwTransport::new(input, output).with_max_line_length(256 * 1024);
+    client
+        .serve(transport)
+        .await
+        .map_err(|_| "MCP initialization failed")?
+        .waiting()
+        .await
+        .map_err(|_| "MCP session failed")?;
+    Ok(())
+}

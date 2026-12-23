@@ -41,7 +41,7 @@ printf '%s\n' 'What is 18 plus 24? Reply in digits.' | ./target/debug/rr ask
 
 To [reuse instructions](docs/operations.md#send-one-live-request), run `./target/debug/rr ask --system-file review.md < diff.txt`. Check that both files are safe to share with OpenRouter.
 
-The client needs no provider key or ledger access. Other clients can use the same [HTTP contract](docs/operations.md#client-contract), including [HK](docs/hk.md).
+The client needs no provider key or ledger access. An [MCP host](docs/operations.md#use-an-mcp-client) can launch `rr mcp` and call `rr_ask`. Scripts and [HK](docs/hk.md) can use the same [HTTP contract](docs/operations.md#client-contract).
 
 ## What a request goes through
 

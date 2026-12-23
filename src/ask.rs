@@ -23,6 +23,49 @@ RR_PORT defaults to 20138 and RR_MAX_TOKENS to 384 (1..4096).
 Use --json for the checked answer and usage. Requests are never retried.";
 const UNCERTAIN: &str = "no verified settlement. Check the gateway ledger before retrying";
 
+pub(super) struct Settings {
+    model: String,
+    key: String,
+    port: u16,
+    tokens: u32,
+}
+
+impl Settings {
+    pub(super) fn load() -> Result<Self, &'static str> {
+        let model = env::var("RR_MODEL").map_err(|_| "RR_MODEL")?;
+        let key = env::var("RR_CLIENT_KEY").map_err(|_| "RR_CLIENT_KEY")?;
+        let port = number("RR_PORT", DEFAULT_PORT)?;
+        let tokens = number("RR_MAX_TOKENS", 384_u32)?;
+        validate_model(&model)?;
+        validate_key(&key)?;
+        if port == 0 || !(1..=4096).contains(&tokens) {
+            return Err("invalid RR_PORT or RR_MAX_TOKENS");
+        }
+        Ok(Self {
+            model,
+            key,
+            port,
+            tokens,
+        })
+    }
+
+    pub(super) async fn ask(
+        &self,
+        system: Option<&str>,
+        prompt: &str,
+    ) -> Result<Value, &'static str> {
+        send(
+            self.port,
+            &self.key,
+            &self.model,
+            self.tokens,
+            system,
+            prompt,
+        )
+        .await
+    }
+}
+
 fn read_system(path: &Path) -> Result<String, &'static str> {
     const INVALID: &str = "expected a regular, nonempty UTF-8 file for --system-file";
     // Reject special files before open (a FIFO could block), then check the handle.
@@ -78,15 +121,7 @@ pub(super) async fn run(mut args: impl Iterator<Item = OsString>) -> Result<(), 
             _ => return Err(HELP),
         }
     }
-    let model = env::var("RR_MODEL").map_err(|_| "RR_MODEL")?;
-    let key = env::var("RR_CLIENT_KEY").map_err(|_| "RR_CLIENT_KEY")?;
-    let port = number("RR_PORT", DEFAULT_PORT)?;
-    let tokens = number("RR_MAX_TOKENS", 384_u32)?;
-    validate_model(&model)?;
-    validate_key(&key)?;
-    if port == 0 || !(1..=4096).contains(&tokens) {
-        return Err("invalid RR_PORT or RR_MAX_TOKENS");
-    }
+    let settings = Settings::load()?;
     let system = system_file.as_deref().map(read_system).transpose()?;
     let input = io::stdin();
     if input.is_terminal() {
@@ -98,7 +133,7 @@ pub(super) async fn run(mut args: impl Iterator<Item = OsString>) -> Result<(), 
         .take(BODY_LIMIT as u64 + 1)
         .read_to_string(&mut prompt)
         .map_err(|_| "expected a UTF-8 prompt on stdin")?;
-    let answer = send(port, &key, &model, tokens, system.as_deref(), &prompt).await?;
+    let answer = settings.ask(system.as_deref(), &prompt).await?;
     let text = if as_json {
         answer.to_string()
     } else {
@@ -129,10 +164,13 @@ pub(super) async fn send(
     prompt: &str,
 ) -> Result<Value, &'static str> {
     if prompt.trim().is_empty() {
-        return Err("expected a nonempty prompt on stdin");
+        return Err("expected a nonempty prompt");
     }
     let mut messages = Vec::with_capacity(2);
     if let Some(content) = system {
+        if content.trim().is_empty() {
+            return Err("expected a nonempty system message");
+        }
         messages.push(json!({"role":"system", "content":content}));
     }
     messages.push(json!({"role":"user", "content":prompt}));
