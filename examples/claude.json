@@ -1,0 +1,39 @@
+{
+  "port": 20139,
+  "state": "/replace/with/private/directory/attempts",
+  "accounts": [
+    {
+      "id": "anthropic",
+      "provider": "anthropic",
+      "key_env": "RR_KEY_ANTHROPIC",
+      "daily": 10,
+      "rpm": 2
+    }
+  ],
+  "routes": [
+    {
+      "id": "claude",
+      "access": "unpriced",
+      "targets": [
+        {
+          "account": "anthropic",
+          "model": "claude-sonnet-5-5",
+          "expected_model": "claude-sonnet-5-5",
+          "max_tokens": 4096
+        }
+      ]
+    },
+    {
+      "id": "claude-haiku",
+      "access": "unpriced",
+      "targets": [
+        {
+          "account": "anthropic",
+          "model": "claude-haiku-5-5",
+          "expected_model": "claude-haiku-5-5",
+          "max_tokens": 4096
+        }
+      ]
+    }
+  ]
+}

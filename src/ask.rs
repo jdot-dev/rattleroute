@@ -279,6 +279,14 @@ impl Settings {
             (200, Some("completed")) => (),
             (401, Some("refused")) => return Err("listener refused RR_CLIENT_KEY"),
             (404, Some("refused")) => return Err("unknown route ID"),
+            (502, Some("pending"))
+                if response
+                    .headers()
+                    .get("x-rr-error")
+                    .is_some_and(|v| v == "unverified_upstream_model") =>
+            {
+                return Err("upstream model unverified. Review the pending attempt before retrying")
+            }
             (400..=599, Some("refused")) => return Err("request refused. Check rr routes status"),
             _ => return Err(UNKNOWN),
         }

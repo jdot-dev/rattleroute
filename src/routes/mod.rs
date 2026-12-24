@@ -23,7 +23,8 @@ const HELP: &str = "Usage: rr routes <command> [FILE] [options]
 
   providers                     List built-in endpoints and documentation
 
-  example STATE                 Print a starter manifest using this absolute state path
+  example STATE [--claude]      Print a starter manifest using this absolute state path
+                                --claude selects pinned Sonnet and Haiku routes
   init FILE                     Create route state once from a private manifest
   status FILE                   Inspect account budgets, health and pending attempts
   explain FILE ID               Preview selection without sending a prompt
@@ -87,12 +88,16 @@ pub(super) async fn run(args: impl Iterator<Item = OsString>) -> Result<(), &'st
     let [command, path, args @ ..] = parts.as_slice() else {
         return Err(HELP);
     };
-    if command == "example" && args.is_empty() && !allow_unpriced {
+    if command == "example" && !allow_unpriced {
         if !Path::new(path).is_absolute() {
             return Err("use an absolute path for the route state");
         }
-        let mut example: serde_json::Value =
-            serde_json::from_str(include_str!("../../examples/routes.json")).map_err(|_| HELP)?;
+        let sample = match args {
+            [] => include_str!("../../examples/routes.json"),
+            [flag] if flag == "--claude" => include_str!("../../examples/claude.json"),
+            _ => return Err(HELP),
+        };
+        let mut example: serde_json::Value = serde_json::from_str(sample).map_err(|_| HELP)?;
         example["state"] = serde_json::json!(path);
         println!(
             "{}",

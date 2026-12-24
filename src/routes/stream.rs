@@ -1,8 +1,8 @@
 //! Incremental, bounded OpenAI-style SSE. Withhold [DONE] until the account
 //! update is durable. Losing the reader before completion leaves a pending debit.
 use super::{
-    chat::{usage, valid_call_id, Chat},
-    config::valid_model,
+    chat::{model_matches, usage, valid_call_id, Chat},
+    config::{valid_model, Api},
     dispatch::{completed, Failure, Shared},
     state::{now, Permit},
 };
@@ -13,6 +13,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use futures_util::stream::try_unfold;
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, io, time::Instant};
 
@@ -25,6 +26,8 @@ struct Reader {
     left: usize,
     chunk: Bytes,
     line: Vec<u8>,
+    relay: bool,
+    expected_model: Option<String>,
     model: Option<String>,
     allowed: Vec<String>,
     names: BTreeMap<u64, String>,
@@ -37,6 +40,30 @@ struct Reader {
 
 fn broken() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "incomplete upstream stream")
+}
+
+// OmniRoute can send this transport heartbeat before the provider responds.
+// Accept only its exact empty shape. It cannot establish a model or finish a chat.
+pub(super) fn relay_keepalive(data: &str) -> bool {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Heartbeat<'a> {
+        id: &'a str,
+        object: &'a str,
+        #[serde(rename = "created")]
+        _created: u64,
+        model: &'a str,
+        #[serde(rename = "choices")]
+        _choices: [(); 0],
+    }
+    data.starts_with('{')
+        && data.len() <= 256
+        && data.contains("chatcmpl-keepalive")
+        && serde_json::from_str::<Heartbeat>(data).is_ok_and(|h| {
+            h.id == "chatcmpl-keepalive"
+                && h.object == "chat.completion.chunk"
+                && h.model == "keepalive"
+        })
 }
 
 impl Reader {
@@ -172,6 +199,9 @@ impl Reader {
             }
             let value = line.strip_prefix(b"data:").ok_or_else(broken)?;
             let data = std::str::from_utf8(value).map_err(|_| broken())?.trim();
+            if self.relay && relay_keepalive(data) {
+                continue;
+            }
             if data == "[DONE]" && self.finished {
                 self.engine
                     .finish(&self.permit, completed(self.started, &self.usage))
@@ -179,6 +209,9 @@ impl Reader {
                     .map_err(|_| broken())?;
                 self.done = true;
                 return Ok(Some((Bytes::from_static(b"data: [DONE]\n\n"), self)));
+            }
+            if !model_matches(data.as_bytes(), self.expected_model.as_deref()) {
+                return Err(broken());
             }
             let raw = serde_json::from_str(data).map_err(|_| broken())?;
             let event = self.event(raw).ok_or_else(broken)?;
@@ -193,6 +226,8 @@ pub(super) fn response(
     upstream: reqwest::Response,
     started: Instant,
     chat: &Chat,
+    api: Api,
+    expected_model: Option<String>,
 ) -> Result<Response, Failure> {
     let mime = upstream
         .headers()
@@ -211,6 +246,8 @@ pub(super) fn response(
         left: ANSWER_LIMIT,
         chunk: Bytes::new(),
         line: Vec::new(),
+        relay: api == Api::Relay,
+        expected_model,
         model: None,
         allowed: chat.tool_names(),
         names: BTreeMap::new(),

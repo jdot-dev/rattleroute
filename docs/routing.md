@@ -87,7 +87,33 @@ Replace the two cloud model placeholders, confirm support for each advertised fe
 
 The opt-in flag goes last. Previewing a route reads the local manifest, state, environment and leases. It makes no inference or catalog call. Serving with the flag enables **all** unpriced routes in that file. Any authorized client can then send material to those providers and incur charges. Use a separate client shell with no provider credentials to run `rr ask --route cloud`.
 
-### Selection and limits
+## Pin a Claude route
+
+The [Claude example](../examples/claude.json) sends buffered text to the Anthropic Messages API. The `claude` alias selects `claude-sonnet-5-5` and `claude-haiku` selects `claude-haiku-5-5`. Both share one account with a sample limit of 10 attempts per UTC day and two per minute. Each request has one destination and no fallback.
+
+With `rr` on your path, load `RR_KEY_ANTHROPIC` from your secret manager in the server shell. Set a separate random `RR_CLIENT_KEY` as in the [local example](#run-a-local-model). Check [model IDs](https://platform.claude.com/docs/en/models/overview) and access for your account before serving. To change a model, update both `model` and `expected_model`.
+
+```sh
+umask 077
+dir=$(mktemp -d "$HOME/.rr-claude.XXXXXX")
+file="$dir/routes.json"
+rr routes example "$dir/attempts" --claude > "$file"
+rr routes init "$file"  # once
+rr routes explain "$file" claude --allow-unpriced
+rr routes serve "$file" --allow-unpriced
+```
+
+After the listener starts, use a separate shell with only the client key and `RR_PORT=20139` exported. The following request can incur charges. Use `--route claude-haiku` to select Haiku.
+
+```sh
+printf '%s\n' 'In one sentence, what is a rolling limit?' | rr ask --route claude --json
+```
+
+For a relay such as OmniRoute, configure a trusted loopback `relay` account and its client key. Set `model` to the ID the relay accepts, for example `anthropic/claude-sonnet-5-5`, and `expected_model` to the exact ID it reports, such as `claude-sonnet-5-5`. Enable streaming and tools only if the relay supports them.
+
+The optional `expected_model` checks the reported ID on each answer or stream event. A relay's empty transport keepalive carries no answer and is ignored. A missing, duplicate or different ID leaves the attempt pending with no replay. Buffered requests return HTTP 502 with `unverified_upstream_model`. A stream can end after partial output without `[DONE]`. This check depends on honest reporting by the upstream service. Checked OpenRouter targets already enforce their own model and reject this setting.
+
+## Selection and limits
 
 - An account has one active attempt at a time across all aliases. Set `daily` to 1–1,000,000 attempts per UTC day and `rpm` to 1–600 per rolling 60 seconds. Every dispatch consumes one attempt, including failures. These limits are local to this state file. Use provider-side controls for spending and account-wide usage.
 - Each route has an `id`, `access` and ordered `targets`. A target specifies `account`, `model` and `max_tokens` from 1 to 65,536. Checked targets allow at most 4,096. Optional `max_input_bytes` applies to the encoded incoming JSON, up to 128 KiB. It is a byte limit, independent of a model's token context.
@@ -121,6 +147,15 @@ Use the configured loopback port with `Authorization: Bearer <client-key>`. Omit
 Send 1–128 text messages with optional leading `system`, ending in `user` or a matched `tool` result. Use one choice, optional `temperature` from 0 to 2 (up to 1 for Anthropic) and either `max_tokens` or `max_completion_tokens` (default 384). Function definitions, tool choice, assistant calls and matched results are supported on tool-enabled targets. RR never executes a function. Validate its name, arguments and authorization in the client. Images, arbitrary provider parameters and the Responses API are outside this contract.
 
 Buffered answers include `rr.route`, `rr.account`, `rr.attempts`, `rr.requested_model`, `rr.provider` when set, `rr.api` and `rr.verified_zero`. The top-level `model` comes from the upstream reply. Successful responses carry `x-rr-stage`, `x-rr-account` and `x-rr-attempt`. For streaming, expect single-line OpenAI-style SSE data events. Text and tool fragments can arrive before settlement. Only `data: [DONE]` signals a completed stream.
+
+Pinned answers also include `rr.expected_model`. Use `rr.timing_ms` on a buffered answer to locate time spent inside the listener.
+
+| Field | Interval |
+| --- | --- |
+| `before_send` | Reading the request, checking eligibility, recording the debit and any earlier attempts |
+| `upstream` | Sending the final request through reading its full reply, including any relay time |
+| `after_read` | Checking the reply and recording the outcome |
+| `total` | Sum of those intervals, excluding client startup and delivery back to the client |
 
 Status and model discovery are snapshots. Use `explain` with `--tokens`, `--bytes`, `--tools` or `--stream` to check a specific request shape. Counters repeat across aliases sharing one account. Count an account once. `usage_reports` records how many completed responses contributed to the token totals. Missing usage is unknown.
 

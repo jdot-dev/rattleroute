@@ -38,6 +38,40 @@ fn invalid(v: Value) -> bool {
 }
 
 #[test]
+fn expected_model_is_an_exact_operator_setting() {
+    for bad in [
+        json!(""),
+        json!("a b"),
+        json!("claude-*"),
+        json!(42),
+        Value::Null,
+    ] {
+        let mut m = manifest();
+        m["routes"][0]["targets"][0]["expected_model"] = bad;
+        assert!(invalid(m));
+    }
+    let mut m = manifest();
+    m["routes"][0]["targets"][2]["expected_model"] = json!("different");
+    assert!(invalid(m), "checked routes already enforce their own model");
+
+    let pinned = Some("claude-test");
+    assert!(chat::model_matches(br#"{"model":"claude-test"}"#, pinned));
+    assert!(chat::model_matches(br#" {"model":"claude-test"}"#, pinned));
+    for body in [
+        r#"{}"#,
+        r#"["claude-test"]"#,
+        r#"{"model":null}"#,
+        r#"{"model":"Claude-test"}"#,
+        r#"{"model":"claude-test-latest"}"#,
+        r#"{"model":"other","model":"claude-test"}"#,
+        r#"{"model":"claude-test","mo\u0064el":"claude-test"}"#,
+        r#"{"other":{"model":"claude-test"}}"#,
+    ] {
+        assert!(!chat::model_matches(body.as_bytes(), pinned), "{body}");
+    }
+}
+
+#[test]
 fn endpoints_and_capabilities_are_operator_owned() {
     for (pointer, value) in [
         ("/accounts/0/base_url", json!("https://provider.invalid/v1")),

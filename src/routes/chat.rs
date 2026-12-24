@@ -6,6 +6,19 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 
+/// Inspect the original object before decoding it into a Value, which would
+/// silently keep only the last of two conflicting model fields.
+pub(super) fn model_matches(bytes: &[u8], expected: Option<&str>) -> bool {
+    #[derive(Deserialize)]
+    struct Reported {
+        model: String,
+    }
+    expected.is_none_or(|id| {
+        bytes.trim_ascii_start().starts_with(b"{")
+            && serde_json::from_slice::<Reported>(bytes).is_ok_and(|r| r.model == id)
+    })
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Message {

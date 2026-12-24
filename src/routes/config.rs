@@ -102,6 +102,9 @@ impl TryFrom<Registration> for Account {
 pub(super) struct Target {
     pub account: String,
     pub model: String,
+    /// Exact ID reported in replies. Relays may strip a provider prefix.
+    #[serde(default, deserialize_with = "crate::wire::present")]
+    pub expected_model: Option<String>,
     pub max_tokens: u32,
     pub max_input_bytes: Option<usize>,
     #[serde(default)]
@@ -244,6 +247,9 @@ impl Manifest {
                 let a = self.account(&t.account).ok_or("unknown target account")?;
                 if !seen.insert((&t.account, &t.model))
                     || !valid_model(&t.model)
+                    || t.expected_model
+                        .as_deref()
+                        .is_some_and(|id| a.api == Api::Checked || !valid_model(id))
                     || !(1..=65536).contains(&t.max_tokens)
                     || t.max_input_bytes
                         .is_some_and(|n| !(1..=BODY_LIMIT).contains(&n))

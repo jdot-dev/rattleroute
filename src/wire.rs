@@ -33,7 +33,9 @@ impl<'de> Deserialize<'de> for Zero {
 }
 
 // Optional means absent. A present field, even null, must pass its validator.
-fn present<'de, T: Deserialize<'de>, D: Deserializer<'de>>(d: D) -> Result<Option<T>, D::Error> {
+pub(crate) fn present<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
     T::deserialize(d).map(Some)
 }
 

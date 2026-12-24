@@ -1,5 +1,5 @@
 use super::{
-    chat::{Chat, Needs},
+    chat::{model_matches, Chat, Needs},
     config::{Account, Api, Manifest, Route, Target},
     plan::Plan,
     state::{now, Outcome, Permit, Store},
@@ -49,6 +49,7 @@ pub(super) enum Failure {
     Unavailable,
     Refused,
     Rejected,
+    ModelMismatch,
     Pending,
     Storage,
 }
@@ -64,12 +65,13 @@ impl IntoResponse for Failure {
             Self::Unavailable => (503, "no_eligible_target", "refused"),
             Self::Refused => (503, "upstream_refused", "refused"),
             Self::Rejected => (400, "upstream_rejected_request", "refused"),
+            Self::ModelMismatch => (502, "unverified_upstream_model", "pending"),
             Self::Pending => (502, "review_pending_attempt", "pending"),
             Self::Storage => (503, "check_route_state_and_policy", "unknown"),
         };
         (
             StatusCode::from_u16(code).unwrap(),
-            [("x-rr-stage", stage)],
+            [("x-rr-stage", stage), ("x-rr-error", reason)],
             Json(json!({"error":{"message":reason,"code":reason,"stage":stage}})),
         )
             .into_response()
@@ -282,6 +284,7 @@ pub(super) fn completed(start: Instant, usage: &Value) -> Outcome {
 }
 
 async fn chat(State(engine): State<Shared>, req: Request) -> Result<Response, Failure> {
+    let received = Instant::now();
     let mime = req
         .headers()
         .get(header::CONTENT_TYPE)
@@ -320,7 +323,6 @@ async fn chat(State(engine): State<Shared>, req: Request) -> Result<Response, Fa
             .post(format!("{}/{path}", account.base_url))
             .timeout(Duration::from_secs(120))
             .json(&chat.request(target, api));
-        let start = Instant::now();
         if account.grant.as_ref().is_some_and(|g| !g.active()) {
             engine
                 .finish(
@@ -333,7 +335,9 @@ async fn chat(State(engine): State<Shared>, req: Request) -> Result<Response, Fa
                 .await?;
             continue;
         }
-        let result = authorize(account, request).send().await;
+        let request = authorize(account, request);
+        let start = Instant::now();
+        let result = request.send().await;
         let response = match result {
             Err(err) if err.is_connect() => {
                 engine
@@ -387,19 +391,49 @@ async fn chat(State(engine): State<Shared>, req: Request) -> Result<Response, Fa
         }
         let id = permit.id;
         let mut reply = if chat.stream {
-            stream::response(engine.clone(), permit, response, start, &chat)?
+            stream::response(
+                engine.clone(),
+                permit,
+                response,
+                start,
+                &chat,
+                api,
+                target.expected_model.clone(),
+            )?
         } else {
             let bytes = read_limited(response, ANSWER_LIMIT)
                 .await
                 .ok_or(Failure::Pending)?;
+            let read = received.elapsed().as_millis();
+            if !model_matches(&bytes, target.expected_model.as_deref()) {
+                return Err(Failure::ModelMismatch);
+            }
             let mut answer = chat.reply(&bytes, target, api).ok_or(Failure::Pending)?;
             engine
                 .finish(&permit, completed(start, &answer["usage"]))
                 .await?;
+            let total = received.elapsed().as_millis();
+            let before = start.duration_since(received).as_millis();
             answer["id"] = json!(format!("chatcmpl-rr-{id}"));
             answer["created"] = json!(now().map_err(|_| Failure::Storage)?);
-            answer["rr"] = json!({"route":route.id,"account":account.id,"attempts":tried.len(),
-                "requested_model":target.model,"api":api,"provider":account.provider,"verified_zero":api == Api::Checked});
+            answer["rr"] = json!({
+                "route": route.id,
+                "account": account.id,
+                "attempts": tried.len(),
+                "timing_ms": {
+                    "before_send": before,
+                    "upstream": read - before,
+                    "after_read": total - read,
+                    "total": total
+                },
+                "requested_model": target.model,
+                "api": api,
+                "provider": account.provider,
+                "verified_zero": api == Api::Checked
+            });
+            if let Some(model) = &target.expected_model {
+                answer["rr"]["expected_model"] = json!(model);
+            }
             Json(answer).into_response()
         };
         let headers = reply.headers_mut();

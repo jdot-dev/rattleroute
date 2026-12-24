@@ -9,6 +9,7 @@ RattleRoute is a loopback inference gateway written in Rust. An operator can kee
 | Goal | Start here |
 | --- | --- |
 | Route by model capabilities, remaining requests or latency | [Named routes](docs/routing.md) with `rr routes serve` |
+| Give clients a pinned Sonnet or Haiku alias | [Claude routes](docs/routing.md#pin-a-claude-route) with `rr routes example STATE --claude` |
 | Check an exact OpenRouter model, price and receipt | [Checked gateway](docs/operations.md) with `rr serve` |
 | Give an HK swarm a shared checked allowance | [HK walkthrough](docs/hk.md) with `rr serve` or `rr serve-pool` |
 

@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use tokio::{sync::Notify, task::JoinHandle};
 
 const CLIENT: &str = "fixture-client-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const KEEPALIVE: &str = r#"{"id":"chatcmpl-keepalive","object":"chat.completion.chunk","created":0,"model":"keepalive","choices":[]}"#;
 
 #[derive(Clone, Default)]
 struct Mock {
@@ -43,10 +44,14 @@ async fn provider(
         .lock()
         .unwrap()
         .push((uri.path().into(), key.into(), body.clone()));
-    let model = &body["model"];
     let prompt = body["messages"].as_array().unwrap().last().unwrap()["content"]
         .as_str()
         .unwrap_or_default();
+    let model = match (body["model"].as_str(), prompt) {
+        (_, "wrong-model") => json!("other-model"),
+        (Some("anthropic/claude-test"), _) => json!("claude-test"),
+        _ => body["model"].clone(),
+    };
     if key.ends_with("_A") {
         match prompt {
             "limit" => {
@@ -104,17 +109,25 @@ async fn provider(
             return ([(header::CONTENT_TYPE, "text/event-stream")], data).into_response();
         }
         let token = json!({"model":model,"choices":[{"index":0,"delta":{"role":"assistant","content":"ok","private":"secret"},"finish_reason":null}]});
-        let finish =
+        let mut finish =
             json!({"model":model,"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]});
+        if prompt == "switch-model" {
+            finish["model"] = json!("other-model");
+        }
         let tokens = json!({"model":model,"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}});
         let tail = if prompt == "cut" {
             ""
         } else {
             "data: [DONE]\r\n\r\n"
         };
+        let prelude = if body["model"] == "anthropic/claude-test" {
+            format!("data: {KEEPALIVE}\n\n")
+        } else {
+            String::new()
+        };
         return (
             [(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")],
-            format!(": hello\n\ndata: {token}\r\n\r\ndata: {finish}\n\ndata: {tokens}\n\n{tail}"),
+            format!("{prelude}: hello\n\ndata: {token}\r\n\r\ndata: {finish}\n\ndata: {tokens}\n\n{tail}"),
         )
             .into_response();
     }
@@ -162,6 +175,10 @@ impl Drop for Fixture {
 
 impl Fixture {
     async fn start(first: &str, second: &str, unpriced: bool) -> Self {
+        Self::configured(first, second, unpriced, false).await
+    }
+
+    async fn configured(first: &str, second: &str, unpriced: bool, pinned: bool) -> Self {
         let dir = folder();
         let path = dir.path().join("state");
         let mock = Mock::default();
@@ -184,10 +201,20 @@ impl Fixture {
                 "targets":[target("a"),target("b")]}]}))
         .unwrap();
         for (a, t) in m.accounts.iter().zip(m.routes[0].targets.iter_mut()) {
-            if a.api == Api::Openai || a.api == Api::Local {
+            if matches!(a.api, Api::Openai | Api::Local | Api::Relay) {
                 t.stream = true;
                 t.tools = true;
             }
+        }
+        if pinned {
+            let primary = &mut m.routes[0].targets[0];
+            primary.model = if first == "relay" {
+                "anthropic/claude-test"
+            } else {
+                "claude-test"
+            }
+            .into();
+            primary.expected_model = Some("claude-test".into());
         }
         m.routes[0].targets[1].priority = 1;
         m.validate().unwrap();
@@ -294,6 +321,92 @@ async fn bounded_fallback_changes_authorization_and_protocol() {
 }
 
 #[tokio::test]
+async fn pinned_replies_check_the_returned_id_before_settling_or_releasing_text() {
+    for api in ["relay", "anthropic"] {
+        let f = Fixture::configured(api, "local", true, true).await;
+        let view = f.get("routes").await;
+        assert_eq!(
+            view["routes"][0]["candidates"][0]["expected_model"],
+            "claude-test"
+        );
+        let success: Value = f.post("ok").send().await.unwrap().json().await.unwrap();
+        let requested = if api == "relay" {
+            "anthropic/claude-test"
+        } else {
+            "claude-test"
+        };
+        assert_eq!(f.mock.posts.lock().unwrap()[0].2["model"], requested);
+        assert_eq!(success["model"], "claude-test");
+        assert_eq!(success["rr"]["requested_model"], requested);
+        assert_eq!(success["rr"]["expected_model"], success["model"]);
+        assert_eq!(success["rr"]["verified_zero"], false);
+        let t = &success["rr"]["timing_ms"];
+        let sum: u64 = ["before_send", "upstream", "after_read"]
+            .iter()
+            .map(|k| t[*k].as_u64().unwrap())
+            .sum();
+        assert_eq!(t["total"], sum);
+
+        let r = f.post("wrong-model").send().await.unwrap();
+        assert_eq!(r.status(), 502);
+        assert_eq!(r.headers()["x-rr-stage"], "pending");
+        assert_eq!(r.headers()["x-rr-error"], "unverified_upstream_model");
+        let error: Value = r.json().await.unwrap();
+        assert_eq!(error["error"]["code"], "unverified_upstream_model");
+        assert!(error.get("choices").is_none());
+        assert!(!error.to_string().contains("other-model"));
+        assert_eq!(f.mock.count(), 2);
+        let state = Snapshot::read(&f.path).unwrap();
+        assert_eq!(state.usage("a").pending, Some(2));
+        assert_eq!(state.usage("a").completed, 1);
+        assert_eq!(state.usage("b").used, 0);
+    }
+}
+
+#[tokio::test]
+async fn pinned_stream_checks_the_first_and_subsequent_events() {
+    for prompt in ["ok", "wrong-model", "switch-model"] {
+        let f = Fixture::configured("relay", "local", true, true).await;
+        let result = f
+            .request(json!({"model":"chat","stream":true,
+            "messages":[{"role":"user","content":prompt}]}))
+            .send()
+            .await;
+        if prompt == "ok" {
+            let text = result.unwrap().text().await.unwrap();
+            assert!(text.contains("claude-test") && text.ends_with("data: [DONE]\n\n"));
+            assert!(!text.contains("keepalive"));
+        } else if let Ok(mut response) = result {
+            while let Ok(part) = response.chunk().await {
+                let part = part.expect("a mismatched stream must not finish normally");
+                let text = String::from_utf8_lossy(&part);
+                assert!(!text.contains("other-model") && !text.contains("[DONE]"));
+                assert_ne!(prompt, "wrong-model", "leaked a mismatched first frame");
+            }
+        }
+        assert_eq!(f.mock.count(), 1);
+        let state = Snapshot::read(&f.path).unwrap();
+        assert_eq!(state.usage("a").pending.is_none(), prompt == "ok");
+    }
+}
+
+#[test]
+fn only_an_empty_relay_heartbeat_can_skip_the_model_check() {
+    assert!(stream::relay_keepalive(KEEPALIVE));
+    for invalid in [
+        KEEPALIVE.replace("[]", "[{}]"),
+        KEEPALIVE.replace("chatcmpl-keepalive", "chatcmpl-other"),
+        KEEPALIVE.replace("chat.completion.chunk", "error"),
+        KEEPALIVE.replace(r#""model":"keepalive""#, r#""model":"wrong""#),
+        KEEPALIVE.replace(r#""choices""#, r#""choices":[{}],"choices""#),
+        KEEPALIVE.replace(r#""choices""#, r#""error":{},"choices""#),
+        KEEPALIVE.replace(r#""choices""#, r#""usage":{},"choices""#),
+    ] {
+        assert!(!stream::relay_keepalive(&invalid), "{invalid}");
+    }
+}
+
+#[tokio::test]
 async fn no_dispatch_without_opt_in_or_with_unsafe_input() {
     let off = Fixture::start("openai", "local", false).await;
     assert_eq!(off.post("hello").send().await.unwrap().status(), 503);
@@ -326,6 +439,7 @@ async fn no_dispatch_without_opt_in_or_with_unsafe_input() {
     let message = json!([{"role":"user","content":"test"}]);
     for extra in [
         json!({"provider":"other"}),
+        json!({"expected_model":"other"}),
         json!({"base_url":"https://provider.invalid"}),
         json!({"tools":[{"type":"web_search"}]}),
         json!({"tool_choice":"required"}),

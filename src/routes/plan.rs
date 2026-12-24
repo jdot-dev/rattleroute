@@ -61,13 +61,17 @@ impl<'a> Plan<'a, '_> {
             let a = c.account;
             let u = self.data.usage(&a.id);
             let (daily, minute) = u.remaining(a, self.at);
-            candidates.push(json!({"account":a.id,"api":a.api,"provider":a.provider,"model":c.target.model,
+            let mut candidate = json!({"account":a.id,"api":a.api,"provider":a.provider,"model":c.target.model,
                 "priority":c.target.priority,"blocked":c.blocked,"daily_left":daily,"minute_left":minute,
                 "cooldown_seconds":u.cooldown_until.saturating_sub(self.at),"pending":u.pending,
                 "last_outcome":u.last_outcome,"latency_ms":u.latency_ms,"completed":u.completed,
                 "usage_reports":u.usage_reports,"prompt_tokens":u.prompt_tokens,"completion_tokens":u.completion_tokens,
                 "stream":c.target.stream,"tools":c.target.tools,"max_tokens":c.target.max_tokens,
-                "max_input_bytes":c.target.max_input_bytes.unwrap_or(crate::BODY_LIMIT)}));
+                "max_input_bytes":c.target.max_input_bytes.unwrap_or(crate::BODY_LIMIT)});
+            if let Some(model) = &c.target.expected_model {
+                candidate["expected_model"] = json!(model);
+            }
+            candidates.push(candidate);
         }
         json!({"id":route.id,"access":route.access,"strategy":route.strategy,
             "max_attempts":route.max_attempts.unwrap_or(1),

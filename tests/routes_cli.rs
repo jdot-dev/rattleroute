@@ -50,6 +50,33 @@ fn save(file: &Path, contents: &str) {
 }
 
 #[tokio::test]
+async fn claude_example_pins_two_models_on_one_opt_in_account() {
+    let dir = folder();
+    let state = dir.path().join("state");
+    let file = dir.path().join("routes.json");
+    let sample = routes("example", &state, &["--claude"], true).await;
+    save(&file, &sample);
+    routes("init", &file, &[], true).await;
+    for (route, model) in [
+        ("claude", "claude-sonnet-5-5"),
+        ("claude-haiku", "claude-haiku-5-5"),
+    ] {
+        let locked = inspect(&file, &[route]).await;
+        assert_eq!(locked["candidates"][0]["blocked"], "unpriced_disabled");
+        let view = inspect(&file, &[route, "--allow-unpriced"]).await;
+        assert_eq!(view["max_attempts"], 1);
+        let target = &view["candidates"][0];
+        assert_eq!(target["account"], "anthropic");
+        assert_eq!(target["api"], "anthropic");
+        assert_eq!(target["model"], model);
+        assert_eq!(target["expected_model"], model);
+        assert_eq!(target["blocked"], "missing_key");
+    }
+    routes("example", &state, &["--claude", "--claude"], false).await;
+    routes("example", &state, &["--unknown"], false).await;
+}
+
+#[tokio::test]
 async fn starter_config_and_commands_need_no_network() {
     let out = rr().args(["routes", "providers"]).output().await.unwrap();
     assert!(out.status.success());
@@ -162,7 +189,7 @@ async fn ask_mcp_and_a_crash_share_one_account_history() {
         .port();
     save(&file,&json!({"port":port,"state":dir.path().join("state"),
         "accounts":[{"id":"box","api":"local","base_url":format!("http://{upstream}/v1"),"daily":4,"rpm":4}],
-        "routes":[{"id":"work","access":"local","targets":[{"account":"box","model":"local-model","max_tokens":1024}]}]
+        "routes":[{"id":"work","access":"local","targets":[{"account":"box","model":"local-model","expected_model":"local-model","max_tokens":1024}]}]
     }).to_string());
     routes("init", &file, &[], true).await;
     let mut router = rr()
@@ -188,6 +215,7 @@ async fn ask_mcp_and_a_crash_share_one_account_history() {
     assert!(out.status.success(), "{out:?}");
     let result: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(result["rr"]["account"], "box");
+    assert_eq!(result["rr"]["expected_model"], "local-model");
     assert_eq!(result["rr"]["verified_zero"], false);
     assert_eq!(mcp_call(port).await["rr"]["route"], "work");
     let mut ask = client(port, "ask").spawn().unwrap();
