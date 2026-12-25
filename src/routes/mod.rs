@@ -1,14 +1,19 @@
 //! Named routes have their own auth, budgets and wire protocol. They cannot
 //! mint HK tickets or settle a checked OpenRouter ledger.
+mod app_ui;
 mod chat;
 mod config;
+mod dashboard;
 mod dispatch;
+mod draft_ui;
 mod plan;
 mod providers;
+mod route_edit;
 mod state;
 mod stream;
 #[cfg(test)]
 mod tests;
+mod tui;
 
 use crate::{validate_key, Checker};
 use chat::Needs;
@@ -16,7 +21,7 @@ pub(super) use config::valid_id;
 use config::Manifest;
 use plan::Plan;
 use state::{now, Outcome, Snapshot, Store};
-use std::{env, ffi::OsString, net::Ipv4Addr, path::Path};
+use std::{env, ffi::OsString, net::Ipv4Addr, path::Path, time::Duration};
 use tokio::net::TcpListener;
 
 const HELP: &str = "Usage: rr routes <command> [FILE] [options]
@@ -25,15 +30,20 @@ const HELP: &str = "Usage: rr routes <command> [FILE] [options]
 
   example STATE [--claude]      Print a starter manifest using this absolute state path
                                 --claude selects pinned Sonnet and Haiku routes
+  config FILE                   Show editable route metadata and source revision
+  stage FILE PATCH NEW_FILE     Create a new private validated manifest (no activation)
   init FILE                     Create route state once from a private manifest
-  status FILE                   Inspect account budgets, health and pending attempts
-  explain FILE ID               Preview selection without sending a prompt
+  status FILE                   Inspect a disk snapshot; pending activity is unknown
+  status FILE --live            Inspect a trusted running listener (RR_CLIENT_KEY)
+  tui FILE [--live] [--once]    Read-only terminal dashboard; --once prints all views
+  draft FILE PATCH --live [--json] Preview a private route draft; no writes or reload
+  explain FILE ID               Preview selection from disk without sending a prompt
                                 [--tokens N] [--bytes N] [--tools] [--stream]
   models FILE ACCOUNT           Query one upstream model list (GET only)
   serve FILE                    Serve named routes on the configured loopback port
   ack FILE ACCOUNT ATTEMPT      Acknowledge a reviewed pending debit while stopped
 
-Use --allow-unpriced with serve, status, explain or models for unpriced paths.
+Use --allow-unpriced with serve, disk status/tui, explain or models for unpriced paths.
 They can incur charges. Checked routes can send prompts to OpenRouter.
 Supply RR_CLIENT_KEY to serve. Set only RR_KEY_* variables named in the file.
 Clients use rr ask --route ID or rr mcp --route ID with RR_CLIENT_KEY and RR_PORT.
@@ -67,6 +77,35 @@ fn requirements(args: &[String]) -> Result<Needs, &'static str> {
         n.tokens = chat::default_tokens();
     }
     Ok(n)
+}
+
+// Live inspection is explicit so an offline command never sends the client key.
+// The running listener supplies its actual access policy and permit state.
+async fn live_status(config: &Manifest, key: &str) -> Result<serde_json::Value, &'static str> {
+    const ERR: &str = "live status unavailable; verify the listener or inspect a disk snapshot";
+    validate_key(key)?;
+    let response = crate::client(false)?
+        .get(format!("http://127.0.0.1:{}/v1/routes", config.port))
+        .bearer_auth(key)
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+        .map_err(|_| ERR)?;
+    let bytes = crate::read_limited(response, crate::CATALOG_LIMIT)
+        .await
+        .ok_or(ERR)?;
+    let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| ERR)?;
+    if value["source"] != "live"
+        || value["state_id"] != state::state_id(&config.state)
+        || value["observed_at"].as_u64().is_none()
+        || value["state_updated_at"].as_u64().is_none()
+        || value["sequence"].as_u64().is_none()
+        || value["allow_unpriced"].as_bool().is_none()
+        || !value["routes"].is_array()
+    {
+        return Err(ERR);
+    }
+    Ok(value)
 }
 
 pub(super) async fn run(args: impl Iterator<Item = OsString>) -> Result<(), &'static str> {
@@ -105,6 +144,50 @@ pub(super) async fn run(args: impl Iterator<Item = OsString>) -> Result<(), &'st
         );
         return Ok(());
     }
+    if command == "draft" {
+        if allow_unpriced {
+            return Err(HELP);
+        }
+        let (patch, json) = match args {
+            [patch, live] if live == "--live" => (patch, false),
+            [patch, live, json] if live == "--live" && json == "--json" => (patch, true),
+            _ => return Err(HELP),
+        };
+        return draft_ui::run(Path::new(path), Path::new(patch), json).await;
+    }
+    if command == "tui" {
+        let live = args.iter().any(|arg| arg == "--live");
+        let once = args.iter().any(|arg| arg == "--once");
+        if args.len() != usize::from(live) + usize::from(once) || (live && allow_unpriced) {
+            return Err(HELP);
+        }
+        return tui::run(Path::new(path), live, once, allow_unpriced).await;
+    }
+    // Configuration previews are credential-free; staging never reads route
+    // state, loads keys or changes the running listener.
+    if matches!(command.as_str(), "config" | "stage") {
+        if allow_unpriced {
+            return Err(HELP);
+        }
+        match (command.as_str(), args) {
+            ("config", []) => {
+                let manifest = Manifest::read(Path::new(path))?;
+                println!(
+                    "{}",
+                    route_edit::projection(&manifest).map_err(route_edit::EditError::code)?
+                );
+                return Ok(());
+            }
+            ("stage", [patch, output]) => {
+                println!(
+                    "{}",
+                    route_edit::stage(Path::new(path), Path::new(patch), Path::new(output))?
+                );
+                return Ok(());
+            }
+            _ => return Err(HELP),
+        }
+    }
     let mut config = Manifest::read(Path::new(path))?;
     match (command.as_str(), args) {
         ("init", []) if !allow_unpriced => {
@@ -125,6 +208,16 @@ pub(super) async fn run(args: impl Iterator<Item = OsString>) -> Result<(), &'st
         _ => (),
     }
     let key = env::var("RR_CLIENT_KEY").ok();
+    if command == "status" && args == ["--live"] {
+        if allow_unpriced {
+            return Err("live status reports the running listener's access policy");
+        }
+        println!(
+            "{}",
+            live_status(&config, key.as_deref().ok_or("RR_CLIENT_KEY")?).await?
+        );
+        return Ok(());
+    }
     config.load_keys(key.as_deref(), |var| env::var(var).ok())?;
     match (command.as_str(), args) {
         ("serve", []) => {

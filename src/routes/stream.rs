@@ -3,7 +3,7 @@
 use super::{
     chat::{model_matches, usage, valid_call_id, Chat},
     config::{valid_model, Api},
-    dispatch::{completed, Failure, Shared},
+    dispatch::{completed, Admission, Failure},
     state::{now, Permit},
 };
 use crate::ANSWER_LIMIT;
@@ -15,10 +15,10 @@ use axum::{
 use futures_util::stream::try_unfold;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::{collections::BTreeMap, io, time::Instant};
+use std::{collections::BTreeMap, io, sync::Arc, time::Instant};
 
 struct Reader {
-    engine: Shared,
+    admission: Arc<Admission>,
     permit: Permit,
     upstream: reqwest::Response,
     started: Instant,
@@ -203,7 +203,8 @@ impl Reader {
                 continue;
             }
             if data == "[DONE]" && self.finished {
-                self.engine
+                self.admission
+                    .engine
                     .finish(&self.permit, completed(self.started, &self.usage))
                     .await
                     .map_err(|_| broken())?;
@@ -221,7 +222,7 @@ impl Reader {
 }
 
 pub(super) fn response(
-    engine: Shared,
+    admission: Arc<Admission>,
     permit: Permit,
     upstream: reqwest::Response,
     started: Instant,
@@ -238,7 +239,7 @@ pub(super) fn response(
         return Err(Failure::Pending);
     }
     let reader = Reader {
-        engine,
+        admission,
         permit,
         upstream,
         started,

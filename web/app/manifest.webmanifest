@@ -1,0 +1,31 @@
+{
+  "id": "/app/",
+  "name": "RattleRoute Operator",
+  "short_name": "RattleRoute",
+  "description": "Read-only operator view for a local RattleRoute listener.",
+  "start_url": "/app/",
+  "scope": "/app/",
+  "display": "standalone",
+  "orientation": "any",
+  "theme_color": "#081a20",
+  "background_color": "#081a20",
+  "categories": [
+    "developer-tools",
+    "utilities"
+  ],
+  "lang": "en",
+  "icons": [
+    {
+      "src": "/app/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/app/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}

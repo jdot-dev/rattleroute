@@ -1,5 +1,7 @@
 # RattleRoute
 
+> **Offline-verified operator parity review candidate.** 92 Rust tests passed including trusted HK/Rattle fixtures; browser and terminal draft workflows verified using disposable loopback data. This is not a production rollout. See [verification gates](docs/wave2-verification.md).
+
 [![CI](https://github.com/jdot-dev/rattleroute/actions/workflows/ci.yml/badge.svg)](https://github.com/jdot-dev/rattleroute/actions/workflows/ci.yml)
 
 **Give a chat client one model name and control where its prompts can go.**
@@ -54,6 +56,18 @@ d=$(mktemp -d)
 ```
 
 The [routing guide](docs/routing.md) walks through a live local request, credentials, streaming, tool calls and recovery. After setup, clients can use `rr ask --route private`, `rr mcp --route private` or HTTP. Keep the state file across restarts.
+
+## Operator interfaces
+
+Each interface reads the same named-route planner and account ledger. Start the named listener from your private manifest using `rr routes serve FILE` with its client key in the environment. Confirm the listener owns its loopback port before entering the key in either browser interface.
+
+- Desktop [web dashboard](docs/web-dashboard.md): `http://127.0.0.1:<port>/dashboard/`, including live routing metadata previews.
+- Standalone [mobile operator app](docs/app.md): `http://127.0.0.1:<port>/app/`, including responsive routes and account views.
+- [Terminal dashboard](docs/terminal-ui.md): `rr routes tui FILE` for disk state or `rr routes tui FILE --live` for the running listener. Add `--once` for a noninteractive report.
+- [Routing compatibility](docs/omniroute-parity.md): authenticated aliases, flat combos, priority and durable round-robin, and metadata-only explain API.
+- [Route drafts](docs/config-draft.md): validated revision-bound previews and separate create-only offline staging; no live activation.
+
+The operator views are read-only. They do not dispatch inference, edit configuration, store provider credentials, acknowledge pending debits or estimate billing. The web preview sends only bounded request shape metadata. The standalone app is browser-installable on supported platforms, not a packaged native application. This is an operational parity slice, not yet a production replacement for all OmniRoute/OmniRoute-RS integrations.
 
 ## Ask the checked gateway without HK
 

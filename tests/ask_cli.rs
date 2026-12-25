@@ -321,3 +321,94 @@ async fn mcp_uses_only_the_listener_and_withholds_unsettled_content() {
         .unwrap();
     assert!(out.status.success() && out.stderr.is_empty());
 }
+
+async fn named_listener() -> (u16, Requests) {
+    async fn refused(State(calls): State<Requests>, Json(body): Json<Value>) -> Response {
+        calls.lock().unwrap().push(body.clone());
+        assert_eq!(body["model"], "chat");
+        let prompt = body["messages"][0]["content"].as_str().unwrap();
+        let reason = if prompt == "malformed" {
+            "untrusted provider secret"
+        } else {
+            "rate_limited"
+        };
+        (axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            [("x-rr-stage", "refused"), ("x-rr-error", "upstream_refused")],
+            Json(json!({"error":{"stage":"refused","message":"untrusted provider secret",
+                "diagnostic":{"reason":reason,"dispatch":"upstream_response","local_debits":1,"retry_after_seconds":90}}})))
+            .into_response()
+    }
+    let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = socket.local_addr().unwrap().port();
+    let calls = Requests::default();
+    let app = Router::new()
+        .route("/v1/chat/completions", post(refused))
+        .with_state(calls.clone());
+    tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
+    (port, calls)
+}
+
+#[tokio::test]
+async fn named_client_reports_only_typed_refusal_details_and_does_not_retry() {
+    let (port, calls) = named_listener().await;
+    let out = run(client(port).args(["--route", "chat", "--json"]), b"limit").await;
+    assert!(!out.status.success() && out.stdout.is_empty());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    let diagnostic: Value = serde_json::from_str(stderr.lines().next().unwrap()).unwrap();
+    assert_eq!(diagnostic["error"]["status"], 503);
+    assert_eq!(
+        diagnostic["error"]["diagnostic"],
+        json!({"reason":"rate_limited","dispatch":"upstream_response","local_debits":1,"retry_after_seconds":90})
+    );
+    assert!(!stderr.contains("untrusted provider secret"));
+    let malformed = run(client(port).args(["--route", "chat"]), b"malformed").await;
+    let stderr = String::from_utf8(malformed.stderr).unwrap();
+    assert!(!malformed.status.success() && malformed.stdout.is_empty());
+    assert!(!stderr.contains("untrusted provider secret"));
+    assert!(stderr.contains("request refused"));
+    assert_eq!(calls.lock().unwrap().len(), 2);
+
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let mut child = configured(port)
+        .args(["mcp", "--route", "chat"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut send = async |message: Value| {
+        stdin
+            .write_all(format!("{message}\n").as_bytes())
+            .await
+            .unwrap();
+        if message.get("id").is_none() {
+            return Value::Null;
+        }
+        let line = timeout(Duration::from_secs(5), stdout.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(!line.contains("untrusted provider secret") && !line.contains(KEY));
+        serde_json::from_str::<Value>(&line).unwrap()
+    };
+    let hello = send(json!({"id":0,"jsonrpc":"2.0","method":"initialize","params":{
+        "protocolVersion":"2025-11-25","clientInfo":{"name":"fixture","version":"1"},"capabilities":{}
+    }})).await;
+    assert_eq!(hello["result"]["serverInfo"]["name"], "rattleroute");
+    send(json!({"jsonrpc":"2.0","method":"notifications/initialized"})).await;
+    let refused = send(json!({"id":1,"jsonrpc":"2.0","method":"tools/call","params":{"name":"rr_ask","arguments":{"prompt":"limit"}}})).await;
+    assert_eq!(refused["result"]["isError"], true);
+    let detail: Value =
+        serde_json::from_str(refused["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(detail, diagnostic);
+    assert_eq!(calls.lock().unwrap().len(), 3);
+    drop(stdin);
+    let out = timeout(Duration::from_secs(5), child.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(out.status.success() && out.stderr.is_empty());
+}

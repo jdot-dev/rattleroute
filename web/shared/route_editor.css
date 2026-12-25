@@ -1,0 +1,28 @@
+/* Shared desktop/PWA editor: only preview controls, no mutation affordance. */
+.rr-editor{margin:1rem 0;padding:1rem;border:1px solid #42665e;border-radius:12px;background:#142724;color:#e8f3ef;overflow-wrap:anywhere}
+.rr-editor h3{font-size:1.05rem;margin:0 0 .4rem}
+.rr-editor h4{font-size:.9rem;margin:1rem 0 .45rem}
+.rr-help,.rr-revision span{color:#b7cbc6;font-size:.83rem;margin:.35rem 0 .7rem}
+.rr-actions,.rr-move{display:flex;flex-wrap:wrap;gap:.45rem;align-items:center}
+.rr-actions button,.rr-move button,.rr-editor-body>button{min-height:44px;max-width:100%;white-space:normal;background:#1b3832;border:1px solid #547b70;color:#e8f3ef;border-radius:8px;padding:.55rem .75rem}
+.rr-editor button:disabled{opacity:.5;cursor:not-allowed}
+.rr-editor button:hover:not(:disabled){border-color:#88dec5}
+.rr-editor button:focus-visible,.rr-editor input:focus-visible,.rr-editor select:focus-visible{outline:2px solid #88dec5;outline-offset:2px}
+.rr-status{font-size:.82rem;color:#c2d6cf;margin:.6rem 0}
+.rr-status[data-state=warn]{color:#ffdc9c}
+.rr-status[data-state=ok]{color:#a0f1cd}
+.rr-revision{display:grid;gap:.35rem;padding:.65rem;border-radius:8px;border:1px solid #36554e;margin-bottom:.75rem}
+.rr-revision code,.rr-revision-text{overflow-wrap:anywhere;font:11px ui-monospace,monospace;color:#b5d5cc}
+.rr-field{display:grid;gap:.25rem;min-width:0;font-size:.82rem;color:#c2d6cf}
+.rr-field select,.rr-field input{font:inherit;color:#e8f3ef;background:#0c201d;border:1px solid #547b70;border-radius:8px;padding:.5rem;min-height:44px;max-width:100%;width:100%}
+.rr-targets{list-style:none;padding:0;margin:.5rem 0;display:grid;gap:.6rem;counter-reset:rr-order}
+.rr-target{counter-increment:rr-order;display:grid;grid-template-columns:minmax(0,1fr) minmax(72px,100px) auto;align-items:end;gap:.5rem;padding:.65rem;border:1px solid #36554e;border-radius:8px}
+.rr-identity{display:grid;gap:.2rem;overflow-wrap:anywhere;min-width:0}
+.rr-identity strong:before{content:counter(rr-order) ". ";color:#88dec5}
+.rr-identity span{font:12px ui-monospace,monospace;color:#b5d5cc}
+.rr-move button{font-size:.75rem;padding:.5rem}
+.rr-changes{padding-left:1.3rem;margin:.4rem 0 .8rem;font-size:.84rem}
+.rr-changes li{margin:.2rem 0}
+.rr-preview{margin-top:.8rem;padding:.7rem;border:1px solid #547b70;border-radius:8px;color:#c8e1d9;font-size:.86rem}
+.rr-preview p{margin:.3rem 0}.rr-preview ol{padding-left:1.3rem}
+@media(max-width:650px){.rr-target{grid-template-columns:minmax(0,1fr) minmax(70px,90px)}.rr-move{grid-column:1/-1}.rr-move button{flex:1}.rr-actions button{flex:1}.rr-editor{padding:.75rem}}

@@ -105,6 +105,21 @@ Stop the server before `"$rr" status --json`. The command takes the same exclusi
 
 There is no automatic refund, reset or repair. Preserve a disputed ledger. If you authorize a new allowance after reconciliation, give it a distinct path and account for all earlier attempts. Copying or rolling back a ledger defeats the bound.
 
+## Replacing a legacy checked HK gateway
+
+An older `omniroute-hk` listener uses the HK1 journal format and the checked API. Use `rr serve`, not the named-route listener, as its replacement. The environment prefix changes from `HK_GATEWAY_` to `RR_` (including the checker and lease configuration where supported). Keep the same journal, model, request limit and verifier requirements. Do not initialize a new allowance merely because the binary changes.
+
+To check two binaries without touching an operational journal or sending inference, run the disposable fixture:
+
+```sh
+python3 tests/legacy_hk_journal.py --legacy /absolute/path/to/omniroute-hk \
+  --rr /absolute/path/to/rr
+```
+
+This checks creation and rollback across ready, partially settled, exhausted and pending journals, and rejection of malformed journals or changed model and limit. It only runs the binaries' offline journal commands in a temporary directory with a minimal environment. It is not a live replacement test. Some legacy binaries expose only textual ledger status; use `--ledger-status` for those.
+
+Drain and stop the old listener before switching the launcher. Verify the unchanged journal again with the new binary and obtain fresh planning tickets if the client uses them. If rollback is needed, stop the new listener first and point the old launcher at the current journal. Never restore an older copy. A pending debit remains pending and must be reconciled before dispatch. This applies only to the checked HK gateway, not the full OmniRoute service.
+
 ## Run a pool
 
 Start from [lanes.json](../examples/lanes.json). Place your edited copy in a private directory. The manifest names environment variables for secrets. Set a total limit of 1–256, then assign at most that many attempts across 1–16 lanes. Give every lane a separate port, client secret, ledger and lease. Provider keys may be shared. Initialize each ledger once with `rr init` and the matching `RR_MODEL`, `RR_MAX_REQUESTS` and `RR_LEDGER`.

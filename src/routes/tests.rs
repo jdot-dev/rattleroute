@@ -261,9 +261,9 @@ async fn pending_attempt_survives_reopen_and_review_never_refunds() {
     let mut s = Store::open(&path).unwrap();
     assert!(Store::open(&path).is_err());
     let at = now().unwrap();
-    let p = s.reserve(a, at, None).await.unwrap();
+    let p = s.reserve(a, at, None, None).await.unwrap();
     assert_eq!(s.data.usage("a").blocked(a, at), Some("busy"));
-    assert!(s.reserve(a, at, None).await.is_err());
+    assert!(s.reserve(a, at, None, None).await.is_err());
     let id = p.id;
     drop(p);
     assert_eq!(s.data.usage("a").blocked(a, at), Some("review"));
@@ -294,11 +294,11 @@ async fn a_damaged_or_replaced_state_cannot_authorize_another_post() {
     Store::init(&path).unwrap();
     assert_eq!(fs::read(&path).unwrap(), original);
     assert!(s
-        .reserve(&m.accounts[0], now().unwrap(), None)
+        .reserve(&m.accounts[0], now().unwrap(), None, None)
         .await
         .is_err());
     assert!(s
-        .reserve(&m.accounts[1], now().unwrap(), None)
+        .reserve(&m.accounts[1], now().unwrap(), None, None)
         .await
         .is_err());
     assert!(s.current().is_err());
@@ -356,8 +356,88 @@ async fn rattle_verifies_route_debit() {
         &env::var("HK_TEST_SHA256").unwrap(),
     )
     .unwrap();
-    let p = s.reserve(&a, now().unwrap(), Some(&checker)).await.unwrap();
+    let p = s
+        .reserve(&a, now().unwrap(), Some(&checker), None)
+        .await
+        .unwrap();
     assert_eq!(s.data.usage("a").pending, Some(p.id));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn round_robin_keeps_priority_tier_cursors_and_handles_manifest_edits() {
+    let mut raw = manifest();
+    for (index, id) in ["a", "b", "c"].into_iter().enumerate() {
+        raw["accounts"][index] = account(id, "local");
+    }
+    raw["accounts"]
+        .as_array_mut()
+        .unwrap()
+        .push(account("d", "local"));
+    let r = &mut raw["routes"][0];
+    r["strategy"] = json!("round-robin");
+    r["targets"].as_array_mut().unwrap().push(target("d"));
+    for index in 0..4 {
+        r["targets"][index]["priority"] = json!(if index >= 2 { 1 } else { 0 });
+        r["targets"][index]["max_tokens"] = json!(if index < 2 { 1024 } else { 4096 });
+    }
+    let mut m: Manifest = serde_json::from_value(raw).unwrap();
+    m.validate().unwrap();
+    m.load_keys(None, |k| Some(format!("test-{k}"))).unwrap();
+    let dir = folder();
+    let path = dir.path().join("counts");
+    Store::init(&path).unwrap();
+    let mut store = Store::open(&path).unwrap();
+    let pick = |m: &Manifest, store: &Store, tokens| {
+        let plan = Plan {
+            manifest: m,
+            data: store.current().unwrap(),
+            at: now().unwrap(),
+            allow_unpriced: true,
+        };
+        plan.inspect(
+            &m.routes[0],
+            Needs {
+                tokens,
+                ..Needs::default()
+            },
+        )["selected"]["account"]
+            .clone()
+    };
+    assert_eq!(pick(&m, &store, 512), "a");
+    assert_eq!(pick(&m, &store, 2048), "c");
+    for (index, priority) in [(0, 0), (2, 1)] {
+        let a = &m.accounts[index];
+        let t = &m.routes[0].targets[index];
+        let p = store
+            .reserve(a, now().unwrap(), None, Some(("chat", priority, &t.model)))
+            .await
+            .unwrap();
+        store
+            .finish(
+                &a.id,
+                p.id,
+                Outcome::Done {
+                    ms: 1,
+                    tokens: None,
+                },
+            )
+            .unwrap();
+        drop(p);
+    }
+    assert_eq!(pick(&m, &store, 512), "b");
+    assert_eq!(pick(&m, &store, 2048), "d");
+    // Restart and a target rename in one priority tier must not reset
+    // its account debit or the other tier's position.
+    drop(store);
+    let store = Store::open(&path).unwrap();
+    assert_eq!(pick(&m, &store, 512), "b");
+    assert_eq!(pick(&m, &store, 2048), "d");
+    m.routes[0].targets[2].model = "new/model:free".into();
+    assert_eq!(pick(&m, &store, 2048), "c");
+    assert_eq!(pick(&m, &store, 512), "b");
+    assert_eq!(store.current().unwrap().sequence, 2);
+    assert_eq!(store.current().unwrap().usage("c").used, 1);
 }
 
 #[cfg(unix)]

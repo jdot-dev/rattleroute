@@ -8,6 +8,7 @@ mod ledger;
 mod mcp;
 mod policy;
 mod pool;
+mod route_diagnostic;
 mod routes;
 mod wire;
 

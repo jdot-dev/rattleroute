@@ -44,6 +44,30 @@ wait "$listener" || true
 
 You can also run `rr mcp --route private` from an MCP host with just the client key, port and optional `RR_MAX_TOKENS`. It exposes one tool, `rr_ask`, with `prompt` and optional `system` text. The caller cannot change the alias. A named request may use several providers. Allow up to 500 seconds for the client and disable host retries.
 
+## Interpret a named-route refusal
+
+An unsuccessful named-route HTTP response includes `error.diagnostic` with a
+fixed reason, dispatch certainty, the number of this request's confirmed local
+ledger debits (or `null` if unknown), and an optional `retry_after_seconds`.
+`rr ask` prints the diagnostic as a JSON line on stderr, followed by its ordinary
+failure guidance, and exits unsuccessfully without answer text on stdout.
+`rr_ask` reports the same safe JSON as an MCP tool error. The existing HTTP
+status, stage and broad error code are unchanged. For older listeners without
+these fields the client falls back to conservative failure guidance.
+
+- `not_dispatched`: no upstream response was obtained and no accepted send is
+  known. A local rejection such as `output_limit` debits zero; a connection
+  failure or closed lease after reservation can still consume a local debit.
+- `upstream_response`: a configured destination replied. A 429 or explicit
+  validation rejection may consume a local debit. This does not prove the
+  provider ran inference or charged money.
+- `uncertain`: inspect the route ledger; an attempt may still be pending.
+  Never automatically retry. `null` means a local debit count was not verified.
+
+When present, Retry-After is the last refused account's cooldown hint (seconds),
+not permission to retry or proof another route will be eligible. Responses
+never include provider error bodies, credentials, or prompt text.
+
 ## Choose destinations
 
 The [starter manifest](../examples/routes.json) includes two cloud placeholders so you can preview filtering before sharing any data. Run `rr routes providers` to list the built-in addresses, APIs and [vendor references](../src/routes/providers.rs). These are configuration presets. A provider can restrict a model, API operation, region, plan or feature independently.
@@ -118,7 +142,8 @@ The optional `expected_model` checks the reported ID on each answer or stream ev
 - An account has one active attempt at a time across all aliases. Set `daily` to 1–1,000,000 attempts per UTC day and `rpm` to 1–600 per rolling 60 seconds. Every dispatch consumes one attempt, including failures. These limits are local to this state file. Use provider-side controls for spending and account-wide usage.
 - Each route has an `id`, `access` and ordered `targets`. A target specifies `account`, `model` and `max_tokens` from 1 to 65,536. Checked targets allow at most 4,096. Optional `max_input_bytes` applies to the encoded incoming JSON, up to 128 KiB. It is a byte limit, independent of a model's token context.
 - Each target must explicitly enable `stream` and `tools` when supported. Set `completion_tokens` to send the output limit as `max_completion_tokens`. These three switches default to false and are unavailable on checked and Anthropic targets.
-- Lower `priority` wins, starting at zero. At equal priority, `balanced` selects the least recently attempted account. Set the route's `strategy` to `latency` to try unseen accounts first and then favor lower smoothed completion times. Ties use recency and manifest order. Selection uses recorded account history, including other aliases.
+- Lower `priority` wins, starting at zero. At equal priority, the default `balanced` selects the least recently attempted account. Set `strategy` to `priority` for stable manifest order independent of recency (including ties), `latency` to try unseen accounts first and then favor lower smoothed completion times, or `round-robin` for a persistent independent rotation per route **and priority tier**. Balancing and latency use recorded account history, including other aliases. Every strategy uses the exact same access, capability, lease, pending, cooldown and quota checks.
+- In `round-robin`, the next eligible target follows the last durably reserved account/model of that alias and priority tier in manifest order, wrapping to the first member. Blocked members are skipped, and a different alias's usage affects shared account eligibility but cannot advance this alias's rotation. A fallback to another priority tier advances only its own tier. Before each possible POST, the router persists the position with the pending account debit in the **same** state replacement. A definite refusal, unknown result, cancellation or later manual review never rolls back a consumed position. A pre-reservation rejection and every status/explain/catalog read consume no position. If the remembered member is removed, renamed or moved to a different tier, rotation for its former tier starts at the first remaining eligible member; this never resets account history. The protected live status and explain response expose `round_robin` (last reserved account/model/attempt by priority) for operator verification.
 - `max_attempts` defaults to one. Raise it to at most four within the target count to permit fallback to a **different account** after a definite refusal. An eligible fallback receives the same prompt. A missing key, expired lease, unsupported capability, cooldown or exhausted budget skips a target before dispatch.
 - Account `lease` optionally points to a private JSON file containing `revision` and Unix `expires_at` in seconds. Expiry or a detected change closes that grant until restart. The optional [Rattle checker](../rattle/README.md) can veto budget allocation, window and lease decisions. Network handling, target ranking and persistence run in Rust.
 
@@ -126,12 +151,15 @@ The manifest allows 128 accounts, 2,048 routes, 128 targets per route and 4,096 
 
 ## HTTP clients
 
-Use the configured loopback port with `Authorization: Bearer <client-key>`. Omit query strings, browser origins and HK tickets.
+Use the configured loopback port with `Authorization: Bearer <client-key>`. Omit query strings and HK tickets. Browser `Origin` headers are refused except for the read-only shape preview POST with an exact `http://127.0.0.1:<port>` origin and matching Host. There is no CORS or cookie-based authorization; inference still rejects browser origins.
 
 | Method | Effect |
 | --- | --- |
 | `GET /v1/models` | List aliases with at least one locally eligible target. |
+| `GET /v1/models/{id}` | Retrieve an eligible alias, or 404 if it is unavailable/unknown. |
+| `GET /v1/combos` | Read a client-facing, flat alias projection. No internal account IDs, endpoint URLs, credential references or quota details. |
 | `GET /v1/routes` | Inspect eligibility, counters, pending attempts and recent outcomes. |
+| `POST /v1/routes/explain` | Evaluate a metadata-only request shape against the same live selection policy, without sending a prompt or creating a debit. |
 | `POST /v1/chat/completions` | Submit one JSON request using an alias in `model`. |
 
 ```json
@@ -157,14 +185,30 @@ Pinned answers also include `rr.expected_model`. Use `rr.timing_ms` on a buffere
 | `after_read` | Checking the reply and recording the outcome |
 | `total` | Sum of those intervals, excluding client startup and delivery back to the client |
 
-Status and model discovery are snapshots. Use `explain` with `--tokens`, `--bytes`, `--tools` or `--stream` to check a specific request shape. Counters repeat across aliases sharing one account. Count an account once. `usage_reports` records how many completed responses contributed to the token totals. Missing usage is unknown.
+Status and model discovery are snapshots. By default, `rr routes status FILE` and `explain FILE ID` inspect disk without contacting the listener. A persistent pending debit cannot distinguish a live request from an orphan, so its `pending_state` is `pending_unknown`; it remains blocked. Use `rr routes status FILE --live` with the client key for the trusted running listener on the manifest's port. This makes only an authenticated loopback GET of `/v1/routes`, checks the reported state-path fingerprint, and uses the running listener's actual access policy (no `--allow-unpriced` flag). A failed live query exits nonzero without substituting a disk snapshot. Verify the listener before sending its client key. The state-path fingerprint is not authentication or a guarantee that an edited manifest matches the running configuration.
+
+The JSON view states its `source` (`live` or `disk`), `observed_at` and `state_updated_at` (Unix seconds). In a live view, `pending_state` is `busy` while a request owns the permit and `review` if it does not. It is reported independently of a target's first blocking reason. Any pending attempt stays debited and ineligible until settled or explicitly reviewed. Use disk-only `explain` with `--tokens`, `--bytes`, `--tools` or `--stream` to check a specific request shape. Counters repeat across aliases sharing one account. Count an account once. `usage_reports` records how many completed responses contributed to the token totals. Missing usage is unknown.
+
+### Inspect a combo before dispatch
+
+For a named route `work`, send only this shape to `POST /v1/routes/explain`:
+
+```json
+{"model":"work","max_tokens":384,"input_bytes":4096,"tools":true,"stream":false}
+```
+
+The model is the configured route ID, not a provider model override. Only `model` is required. The output limit defaults to 384; optional `input_bytes` is the full expected encoded chat request in bytes (1–131072; omit if unknown); `stream` and `tools` default false; optional `temperature` is 0–2. No messages, arbitrary provider parameters, access override or credential are accepted. The response includes `requirements`, `selected`, ordered candidates and reasons, actual access policy, `sequence`, `source` and observation times; `reservation:false` means no debit or dispatch. Even a successful preview with a selected model cannot promise later availability: the real request is validated again and reserves its own durable debit. When a route is known but no target qualifies, the response is 200 with `selected:null`. An unknown alias returns 404. Invalid shape returns 400; preview body is capped at 4096 bytes.
+
+`GET /v1/combos` uses OmniRoute's client-facing flat `object:list` projection (`name`, `strategy`, model steps, `accountPinned`); it does **not** import nested combos or implement every OmniRoute strategy. It lists configured aliases in priority order for each route, with `rr.available` at the current generic eligibility snapshot. It conservatively reports the gateway's unproven/nonadvertised vision, reasoning and caching capabilities as false; `rr.tools` and `rr.stream` are true only when every declared target supports them. A configured alias is not a proof of provider health. Use the shape preview and live route status to understand blocking. No account names or private connection details are required by this client-facing projection.
 
 ## Recover a pending attempt
 
 A connection failure, expired grant before send, explicit direct 401/403/429 or checked pre-dispatch refusal can allow a different account to be tried. The router observes `Retry-After` on eligible refusals. A direct validation rejection consumes its attempt and ends that request. Relay HTTP errors, server failures, malformed responses and incomplete streams can leave an attempt pending. Never automatically replay a POST after a timeout, disconnect or missing completion marker.
 
-1. Inspect `GET /v1/routes` while running. A busy account may still finish. Stop the listener after work drains. Offline status sees any unfinished debit as needing review.
-2. Run `rr routes status "$file"`. Check the affected account, pending attempt number and provider records. A pending account is blocked across every alias. Other eligible accounts can take new work.
+1. Inspect `rr routes status "$file" --live` (or authenticated `GET /v1/routes`) while running. A busy account may still finish. Stop the listener after work drains.
+2. Run `rr routes status "$file"`. This disk view cannot certify whether the process has stopped; confirm that independently. Check the affected account, pending attempt number and provider records. A pending account is blocked across every alias. Other eligible accounts can take new work.
 3. Once you have reconciled the outcome or accepted the unresolved risk, run `rr routes ack "$file" ACCOUNT ATTEMPT` while stopped. Supply the exact account and number. The debit stays counted. The command neither resends the prompt nor recovers the answer.
+
+Round-robin uses an optional `round_robin` map in the existing checksummed RR1 state body. Empty maps are omitted, so all legacy RR1 files without cursors remain readable and unchanged. After any round-robin debit, pre-round-robin binaries reject the unfamiliar field and must **fail closed**. Do not downgrade them onto the new file, delete state, restore an old allowance, or manually remove a cursor to force startup. Use an up-to-date compatible reader for recovery and retain the current durable snapshot and any pending debit. No checked HK1 journal format changes.
 
 On storage errors, preserve the files and investigate first. Never delete state to clear a block. The state contains counters and outcomes, without API keys, prompts or replies. It relies on a trusted local filesystem and clock. See [deployment assumptions](../SECURITY.md).

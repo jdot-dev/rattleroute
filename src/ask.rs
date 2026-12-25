@@ -1,4 +1,5 @@
 //! One-shot loopback client. Only the server holds a provider key or opens a ledger.
+use crate::route_diagnostic::{Diagnostic, Dispatch};
 use crate::{
     client, number, read_limited, validate_key, validate_model, wire, ANSWER_LIMIT, BODY_LIMIT,
     DEFAULT_PORT,
@@ -21,8 +22,99 @@ The complete JSON request must fit in 128 KiB.
 Supply the listener's RR_CLIENT_KEY and optionally RR_MAX_TOKENS (default 384).
 By default set RR_MODEL to vendor/model:free for checked OpenRouter on RR_PORT
 20138. With --route ID use a named route on RR_PORT 20139. A named route can
-contact several providers and incur charges. Use --json for routing and usage.";
+contact several providers and incur charges. Use --json for routing and usage; named-route errors include safe diagnostic JSON on stderr.";
 const UNCERTAIN: &str = "no verified settlement. Check the gateway ledger before retrying";
+
+#[derive(Debug)]
+pub(super) enum AskError {
+    Message(&'static str),
+    Route {
+        status: u16,
+        stage: &'static str,
+        diagnostic: Diagnostic,
+    },
+}
+
+impl From<&'static str> for AskError {
+    fn from(message: &'static str) -> Self {
+        Self::Message(message)
+    }
+}
+
+impl AskError {
+    pub(super) fn diagnostic(&self) -> Option<Value> {
+        match self {
+            Self::Route {
+                status,
+                stage,
+                diagnostic,
+            } => Some(json!({
+                "error": {"status":status, "stage":stage, "diagnostic":diagnostic}
+            })),
+            Self::Message(_) => None,
+        }
+    }
+
+    pub(super) fn message(&self) -> &'static str {
+        match self {
+            Self::Message(message) => message,
+            Self::Route {
+                stage: "refused", ..
+            } => "request refused. Check rr routes status",
+            Self::Route { .. } => "no confirmed reply. Check route state before retrying",
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct ErrorEnvelope {
+    error: ErrorDetails,
+}
+#[derive(serde::Deserialize)]
+struct ErrorDetails {
+    stage: String,
+    diagnostic: Diagnostic,
+}
+
+// Never relay arbitrary text from the listener's body or headers.
+async fn route_error(
+    mut response: reqwest::Response,
+    status: u16,
+    stage: &'static str,
+) -> Option<AskError> {
+    // The shared answer reader intentionally rejects non-200 responses.
+    // Read only a bounded error envelope here; never forward its raw bytes.
+    const LIMIT: usize = 8192;
+    if response.content_length().is_some_and(|n| n > LIMIT as u64) {
+        return None;
+    }
+    let body = tokio::time::timeout(Duration::from_secs(2), async {
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.ok()? {
+            if chunk.len() > LIMIT - bytes.len() {
+                return None;
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Some(bytes)
+    })
+    .await
+    .ok()??;
+    let reply: ErrorEnvelope = serde_json::from_slice(&body).ok()?;
+    let d = reply.error.diagnostic;
+    if reply.error.stage != stage
+        || d.local_debits.is_some_and(|n| n > 4)
+        || (stage == "pending" && d.dispatch != Dispatch::Uncertain)
+        || (stage == "unknown" && d.dispatch != Dispatch::Uncertain)
+    {
+        return None;
+    }
+    Some(AskError::Route {
+        status,
+        stage,
+        diagnostic: d,
+    })
+}
 
 pub(super) struct Settings {
     model: String,
@@ -60,11 +152,7 @@ impl Settings {
         })
     }
 
-    pub(super) async fn ask(
-        &self,
-        system: Option<&str>,
-        prompt: &str,
-    ) -> Result<Value, &'static str> {
+    pub(super) async fn ask(&self, system: Option<&str>, prompt: &str) -> Result<Value, AskError> {
         if self.routed {
             return self.route(system, prompt).await;
         }
@@ -77,6 +165,7 @@ impl Settings {
             prompt,
         )
         .await
+        .map_err(AskError::from)
     }
 }
 
@@ -156,7 +245,15 @@ pub(super) async fn run(mut args: impl Iterator<Item = OsString>) -> Result<(), 
         .take(BODY_LIMIT as u64 + 1)
         .read_to_string(&mut prompt)
         .map_err(|_| "expected a UTF-8 prompt on stdin")?;
-    let answer = settings.ask(system.as_deref(), &prompt).await?;
+    let answer = match settings.ask(system.as_deref(), &prompt).await {
+        Ok(answer) => answer,
+        Err(error) => {
+            if let Some(diagnostic) = error.diagnostic() {
+                eprintln!("{diagnostic}");
+            }
+            return Err(error.message());
+        }
+    };
     let text = if as_json {
         answer.to_string()
     } else {
@@ -266,29 +363,45 @@ async fn verified(
 }
 
 impl Settings {
-    async fn route(&self, system: Option<&str>, prompt: &str) -> Result<Value, &'static str> {
+    async fn route(&self, system: Option<&str>, prompt: &str) -> Result<Value, AskError> {
         const UNKNOWN: &str = "no confirmed reply. Check route state before retrying";
         let body = json!({"model":self.model,"messages":messages(system,prompt)?,"max_tokens":self.tokens,"stream":false});
         let response = post(self.port, &self.key, body, 500, UNKNOWN).await?;
         let mut stages = response.headers().get_all("x-rr-stage").iter();
         let stage = stages.next().and_then(|v| v.to_str().ok());
         if stages.next().is_some() {
-            return Err(UNKNOWN);
+            return Err(UNKNOWN.into());
         }
-        match (response.status().as_u16(), stage) {
+        let status = response.status().as_u16();
+        match (status, stage) {
             (200, Some("completed")) => (),
-            (401, Some("refused")) => return Err("listener refused RR_CLIENT_KEY"),
-            (404, Some("refused")) => return Err("unknown route ID"),
-            (502, Some("pending"))
-                if response
-                    .headers()
-                    .get("x-rr-error")
-                    .is_some_and(|v| v == "unverified_upstream_model") =>
-            {
-                return Err("upstream model unverified. Review the pending attempt before retrying")
+            (400..=599, Some(stage @ ("refused" | "pending" | "unknown"))) => {
+                // A legacy local listener may not have typed diagnostics. Keep
+                // the previous fail-closed guidance in that case.
+                let legacy = match (status, stage) {
+                    (401, "refused") => "listener refused RR_CLIENT_KEY",
+                    (404, "refused") => "unknown route ID",
+                    (502, "pending")
+                        if response
+                            .headers()
+                            .get("x-rr-error")
+                            .is_some_and(|v| v == "unverified_upstream_model") =>
+                    {
+                        "upstream model unverified. Review the pending attempt before retrying"
+                    }
+                    (_, "refused") => "request refused. Check rr routes status",
+                    _ => UNKNOWN,
+                };
+                let stage = match stage {
+                    "refused" => "refused",
+                    "pending" => "pending",
+                    _ => "unknown",
+                };
+                return Err(route_error(response, status, stage)
+                    .await
+                    .unwrap_or_else(|| legacy.into()));
             }
-            (400..=599, Some("refused")) => return Err("request refused. Check rr routes status"),
-            _ => return Err(UNKNOWN),
+            _ => return Err(UNKNOWN.into()),
         }
         let bytes = read_limited(response, ANSWER_LIMIT).await.ok_or(UNKNOWN)?;
         let answer: Value = serde_json::from_slice(&bytes).map_err(|_| UNKNOWN)?;
@@ -297,7 +410,7 @@ impl Settings {
                 .as_str()
                 .is_none()
         {
-            return Err(UNKNOWN);
+            return Err(UNKNOWN.into());
         }
         Ok(answer)
     }

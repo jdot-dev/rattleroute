@@ -63,6 +63,9 @@ async fn provider(
                     .into_response()
             }
             "invalid" => return (StatusCode::BAD_REQUEST, "private diagnostic").into_response(),
+            "unavailable" => {
+                return (StatusCode::SERVICE_UNAVAILABLE, "private diagnostic").into_response()
+            }
             "auth" => return (StatusCode::UNAUTHORIZED, "private diagnostic").into_response(),
             "error" => return (StatusCode::BAD_GATEWAY, "private diagnostic").into_response(),
             "redirect" => {
@@ -179,6 +182,16 @@ impl Fixture {
     }
 
     async fn configured(first: &str, second: &str, unpriced: bool, pinned: bool) -> Self {
+        Self::with_attempts(first, second, unpriced, pinned, 2).await
+    }
+
+    async fn with_attempts(
+        first: &str,
+        second: &str,
+        unpriced: bool,
+        pinned: bool,
+        attempts: usize,
+    ) -> Self {
         let dir = folder();
         let path = dir.path().join("state");
         let mock = Mock::default();
@@ -197,7 +210,7 @@ impl Fixture {
         .await;
         let mut m: Manifest = serde_json::from_value(json!({"port":20139,"state":path,
             "accounts":[account("a",first),account("b",second)],
-            "routes":[{"id":"chat","access":"unpriced","max_attempts":2,
+            "routes":[{"id":"chat","access":"unpriced","max_attempts":attempts,
                 "targets":[target("a"),target("b")]}]}))
         .unwrap();
         for (a, t) in m.accounts.iter().zip(m.routes[0].targets.iter_mut()) {
@@ -719,4 +732,139 @@ async fn streamed_tool_name_must_resolve_to_a_declared_function() {
         assert_eq!(d.usage("a").pending.is_none(), valid);
         assert_eq!(d.usage("a").usage_reports, 0);
     }
+}
+
+#[tokio::test]
+async fn refusal_diagnostics_distinguish_prereservation_and_upstream_attempts() {
+    let f = Fixture::with_attempts("openai", "local", true, false, 1).await;
+    let r = f.request(json!({"model":"chat","messages":[{"role":"user","content":"oversized output"}],"max_tokens":4097})).send().await.unwrap();
+    assert_eq!(r.status(), 503);
+    assert_eq!(r.headers()["x-rr-stage"], "refused");
+    assert_eq!(r.headers()["x-rr-error"], "no_eligible_target");
+    assert!(r.headers().get(header::RETRY_AFTER).is_none());
+    let body: Value = r.json().await.unwrap();
+    assert_eq!(
+        body["error"]["diagnostic"],
+        json!({
+            "reason":"output_limit","dispatch":"not_dispatched","local_debits":0,"retry_after_seconds":null
+        })
+    );
+    assert_eq!(f.mock.count(), 0);
+    assert_eq!(Snapshot::read(&f.path).unwrap().sequence, 0);
+
+    let r = f.post("limit").send().await.unwrap();
+    assert_eq!(r.status(), 503);
+    assert_eq!(r.headers()["x-rr-error"], "upstream_refused");
+    assert_eq!(r.headers()[header::RETRY_AFTER], "90");
+    let body: Value = r.json().await.unwrap();
+    assert_eq!(
+        body["error"]["diagnostic"],
+        json!({
+            "reason":"rate_limited","dispatch":"upstream_response","local_debits":1,"retry_after_seconds":90
+        })
+    );
+    assert!(!body.to_string().contains("private diagnostic"));
+    assert_eq!(f.mock.count(), 1);
+    let ledger = Snapshot::read(&f.path).unwrap();
+    assert_eq!(ledger.sequence, 1);
+    assert_eq!(ledger.usage("a").used, 1);
+    assert_eq!(ledger.usage("a").pending, None);
+
+    let f = Fixture::start("openai", "local", true).await;
+    let r = f.post("invalid").send().await.unwrap();
+    assert_eq!(r.status(), 400);
+    assert_eq!(r.headers()["x-rr-error"], "upstream_rejected_request");
+    assert!(r.headers().get(header::RETRY_AFTER).is_none());
+    let body: Value = r.json().await.unwrap();
+    assert_eq!(
+        body["error"]["diagnostic"],
+        json!({
+            "reason":"invalid_upstream_request","dispatch":"upstream_response","local_debits":1,"retry_after_seconds":null
+        })
+    );
+    assert!(!body.to_string().contains("private diagnostic"));
+    assert_eq!(f.mock.count(), 1);
+    let ledger = Snapshot::read(&f.path).unwrap();
+    assert_eq!(ledger.sequence, 1);
+    assert_eq!(ledger.usage("a").used, 1);
+    assert_eq!(ledger.usage("a").pending, None);
+
+    let f = Fixture::start("openai", "local", true).await;
+    let r = f.post("unavailable").send().await.unwrap();
+    assert_eq!(r.status(), 502);
+    assert_eq!(r.headers()["x-rr-stage"], "pending");
+    assert!(r.headers().get(header::RETRY_AFTER).is_none());
+    let body: Value = r.json().await.unwrap();
+    assert_eq!(
+        body["error"]["diagnostic"],
+        json!({
+            "reason":"review_pending_attempt","dispatch":"uncertain","local_debits":1,"retry_after_seconds":null
+        })
+    );
+    assert!(!body.to_string().contains("private diagnostic"));
+    assert_eq!(f.mock.count(), 1);
+    let ledger = Snapshot::read(&f.path).unwrap();
+    assert_eq!(ledger.sequence, 1);
+    assert_eq!(ledger.usage("a").used, 1);
+    assert_eq!(ledger.usage("a").pending, Some(1));
+}
+
+#[tokio::test]
+async fn dashboard_assets_are_local_and_never_weaken_api_auth() {
+    let fixture = Fixture::start("openai", "local", true).await;
+    let base = fixture.root.strip_suffix("/v1").unwrap();
+    let http = crate::client(false).unwrap();
+    for (path, mime) in [
+        ("/dashboard", "text/html"),
+        ("/dashboard/assets/dashboard.css", "text/css"),
+        ("/dashboard/assets/dashboard.js", "text/javascript"),
+    ] {
+        let reply = http.get(format!("{base}{path}")).send().await.unwrap();
+        assert_eq!(reply.status(), 200);
+        assert!(reply.headers()[header::CONTENT_TYPE]
+            .to_str()
+            .unwrap()
+            .starts_with(mime));
+        assert_eq!(reply.headers()[header::CACHE_CONTROL], "no-store");
+        let csp = reply.headers()[header::CONTENT_SECURITY_POLICY]
+            .to_str()
+            .unwrap();
+        assert!(
+            csp.contains("connect-src 'self'")
+                && csp.contains("frame-ancestors 'none'")
+                && csp.contains("form-action 'none'")
+        );
+        let body = reply.text().await.unwrap();
+        assert!(!body.contains(CLIENT) && !body.contains("fake-RR_KEY"));
+    }
+    assert_eq!(
+        http.get(format!("{base}/v1/routes"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    assert_eq!(
+        http.get(format!("{base}/v1/models"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    assert_eq!(
+        http.post(format!("{base}/dashboard"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        405
+    );
+    let routes = fixture.get("routes").await;
+    assert_eq!(routes["source"], "live");
+    assert_eq!(routes["sequence"], 0);
+    assert_eq!(fixture.get("models").await["data"][0]["id"], "chat");
+    assert_eq!(fixture.mock.count(), 0);
+    assert_eq!(Snapshot::read(&fixture.path).unwrap().sequence, 0);
 }

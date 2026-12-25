@@ -1,19 +1,20 @@
 use super::{
     chat::{model_matches, Chat, Needs},
-    config::{Account, Api, Manifest, Route, Target},
-    plan::Plan,
+    config::{Account, Api, Manifest, Route, Strategy, Target},
+    plan::{Explain, Plan},
     state::{now, Outcome, Permit, Store},
     stream,
 };
+use crate::route_diagnostic::{Diagnostic, Reason};
 use crate::{client, read_limited, Checker, ANSWER_LIMIT, BODY_LIMIT, CATALOG_LIMIT};
 use axum::{
     body::to_bytes,
-    extract::{Request, State},
-    http::{header, HeaderMap, HeaderValue, StatusCode},
+    extract::{Path, Request, State},
+    http::{header, HeaderMap, HeaderValue, Method, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{get, post},
-    Json, Router,
+    routing::{get, patch, post},
+    Extension, Json, Router,
 };
 use reqwest::{Client, RequestBuilder};
 use serde_json::{json, Value};
@@ -23,7 +24,7 @@ use std::{
 };
 use subtle::ConstantTimeEq;
 use tokio::{
-    sync::{Mutex, Semaphore},
+    sync::{Mutex, OwnedSemaphorePermit, Semaphore},
     time::timeout,
 };
 
@@ -34,10 +35,17 @@ pub(super) struct Engine {
     store: Mutex<Store>,
     checker: Option<Checker>,
     http: Client,
-    slots: Semaphore,
+    slots: Arc<Semaphore>,
 }
 
 pub(super) type Shared = Arc<Engine>;
+
+// The middleware keeps one reference until the handler returns. An SSE reader
+// retains another until its body ends, errors, or is dropped by the client.
+pub(super) struct Admission {
+    pub engine: Shared,
+    _slot: OwnedSemaphorePermit,
+}
 
 #[derive(Debug)]
 pub(super) enum Failure {
@@ -46,35 +54,117 @@ pub(super) enum Failure {
     TooLarge,
     Unknown,
     Busy,
-    Unavailable,
+    Unavailable(Reason),
     Refused,
     Rejected,
     ModelMismatch,
     Pending,
     Storage,
+    Detailed(Box<Failure>, Diagnostic),
+}
+
+impl Failure {
+    fn detailed(self, diagnostic: Diagnostic) -> Self {
+        Self::Detailed(Box::new(self), diagnostic)
+    }
+
+    fn pending_count(self, debits: usize) -> Self {
+        let (reason, count) = match self {
+            Self::ModelMismatch => (Reason::UnverifiedUpstreamModel, Some(debits)),
+            Self::Storage => (Reason::CheckRouteStateAndPolicy, None),
+            _ => (Reason::ReviewPendingAttempt, Some(debits)),
+        };
+        self.detailed(Diagnostic::unknown(reason, count))
+    }
 }
 
 impl IntoResponse for Failure {
     fn into_response(self) -> Response {
-        let (code, reason, stage) = match self {
-            Self::Denied => (401, "unauthorized", "refused"),
-            Self::Invalid => (400, "invalid_chat_request", "refused"),
-            Self::TooLarge => (413, "request_too_large", "refused"),
-            Self::Unknown => (404, "unknown_route", "refused"),
-            Self::Busy => (429, "router_busy", "refused"),
-            Self::Unavailable => (503, "no_eligible_target", "refused"),
-            Self::Refused => (503, "upstream_refused", "refused"),
-            Self::Rejected => (400, "upstream_rejected_request", "refused"),
-            Self::ModelMismatch => (502, "unverified_upstream_model", "pending"),
-            Self::Pending => (502, "review_pending_attempt", "pending"),
-            Self::Storage => (503, "check_route_state_and_policy", "unknown"),
+        let (failure, explicit) = match self {
+            Self::Detailed(failure, diagnostic) => (*failure, Some(diagnostic)),
+            other => (other, None),
         };
-        (
+        let (code, reason, stage, default) = match failure {
+            Self::Denied => (
+                401,
+                "unauthorized",
+                "refused",
+                Diagnostic::local(Reason::Unauthorized),
+            ),
+            Self::Invalid => (
+                400,
+                "invalid_chat_request",
+                "refused",
+                Diagnostic::local(Reason::InvalidChatRequest),
+            ),
+            Self::TooLarge => (
+                413,
+                "request_too_large",
+                "refused",
+                Diagnostic::local(Reason::RequestTooLarge),
+            ),
+            Self::Unknown => (
+                404,
+                "unknown_route",
+                "refused",
+                Diagnostic::local(Reason::UnknownRoute),
+            ),
+            Self::Busy => (
+                429,
+                "router_busy",
+                "refused",
+                Diagnostic::local(Reason::RouterBusy),
+            ),
+            Self::Unavailable(reason) => (
+                503,
+                "no_eligible_target",
+                "refused",
+                Diagnostic::local(reason),
+            ),
+            Self::Refused => (
+                503,
+                "upstream_refused",
+                "refused",
+                Diagnostic::unknown(Reason::UpstreamRefused, None),
+            ),
+            Self::Rejected => (
+                400,
+                "upstream_rejected_request",
+                "refused",
+                Diagnostic::unknown(Reason::UpstreamRejectedRequest, None),
+            ),
+            Self::ModelMismatch => (
+                502,
+                "unverified_upstream_model",
+                "pending",
+                Diagnostic::unknown(Reason::UnverifiedUpstreamModel, None),
+            ),
+            Self::Pending => (
+                502,
+                "review_pending_attempt",
+                "pending",
+                Diagnostic::unknown(Reason::ReviewPendingAttempt, None),
+            ),
+            Self::Storage => (
+                503,
+                "check_route_state_and_policy",
+                "unknown",
+                Diagnostic::unknown(Reason::CheckRouteStateAndPolicy, None),
+            ),
+            Self::Detailed(_, _) => unreachable!("only one diagnostic is attached"),
+        };
+        let diagnostic = explicit.unwrap_or(default);
+        let mut response = (
             StatusCode::from_u16(code).unwrap(),
             [("x-rr-stage", stage), ("x-rr-error", reason)],
-            Json(json!({"error":{"message":reason,"code":reason,"stage":stage}})),
-        )
-            .into_response()
+            Json(json!({"error":{"message":reason,"code":reason,"stage":stage,"diagnostic":diagnostic}})),
+        ).into_response();
+        if let Some(seconds) = diagnostic.retry_after_seconds {
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from(seconds));
+        }
+        response
     }
 }
 
@@ -92,17 +182,48 @@ pub(super) fn app(
         store: Mutex::new(store),
         checker,
         http: client(false)?,
-        slots: Semaphore::new(32),
+        slots: Arc::new(Semaphore::new(32)),
     });
     Ok(Router::new()
         .route("/v1/models", get(models))
+        .route("/v1/models/{model}", get(model))
+        .route("/v1/combos", get(combos))
         .route("/v1/routes", get(status))
+        .route("/v1/routes/explain", post(explain))
+        .route("/v1/routes/config", get(edit_config))
+        .route("/v1/routes/config/preview", patch(edit_preview))
         .route("/v1/chat/completions", post(chat))
         .route_layer(middleware::from_fn_with_state(engine.clone(), guard))
-        .with_state(engine))
+        .with_state(engine)
+        .merge(super::dashboard::routes())
+        .merge(super::app_ui::routes()))
 }
 
-async fn guard(State(engine): State<Shared>, request: Request, next: Next) -> Response {
+// Browser clients may inspect a route shape on the same trusted loopback
+// origin. This narrow exception cannot authorize inference, state edits,
+// cross-origin requests, or requests with query strings / HK tickets.
+fn origin_allowed(engine: &Engine, req: &Request) -> bool {
+    let mut origins = req.headers().get_all(header::ORIGIN).iter();
+    let Some(origin) = origins.next() else {
+        return true;
+    };
+    let metadata_preview = (req.method() == Method::POST
+        && req.uri().path() == "/v1/routes/explain")
+        || (req.method() == Method::PATCH && req.uri().path() == "/v1/routes/config/preview");
+    if origins.next().is_some() || !metadata_preview {
+        return false;
+    }
+    let host = format!("127.0.0.1:{}", engine.manifest.port);
+    let mut hosts = req.headers().get_all(header::HOST).iter();
+    let expected = format!("http://{host}");
+    hosts
+        .next()
+        .is_some_and(|v| v.as_bytes() == host.as_bytes())
+        && hosts.next().is_none()
+        && origin.as_bytes() == expected.as_bytes()
+}
+
+async fn guard(State(engine): State<Shared>, mut request: Request, next: Next) -> Response {
     let headers = request.headers();
     let mut auth = headers.get_all(header::AUTHORIZATION).iter();
     let token = auth
@@ -113,11 +234,16 @@ async fn guard(State(engine): State<Shared>, request: Request, next: Next) -> Re
     {
         Failure::Denied.into_response()
     } else if request.uri().query().is_some()
-        || headers.contains_key(header::ORIGIN)
+        || !origin_allowed(&engine, &request)
         || headers.contains_key(crate::admission::TICKET)
     {
         Failure::Invalid.into_response()
-    } else if let Ok(_slot) = engine.slots.try_acquire() {
+    } else if let Ok(slot) = engine.slots.clone().try_acquire_owned() {
+        let admission = Arc::new(Admission {
+            engine,
+            _slot: slot,
+        });
+        request.extensions_mut().insert(admission.clone());
         next.run(request).await
     } else {
         Failure::Busy.into_response()
@@ -147,10 +273,119 @@ async fn models(State(engine): State<Shared>) -> Result<Json<Value>, Failure> {
         at: now().map_err(|_| Failure::Storage)?,
         allow_unpriced: engine.allow_unpriced,
     };
-    let data: Vec<_> = engine.manifest.routes.iter().filter(|r| {
-        plan.candidates(r, Needs::default()).iter().any(|c| c.blocked.is_none())
-    }).map(|r| json!({"id":r.id,"object":"model","created":0,"owned_by":"rattleroute","access":r.access})).collect();
+    let data: Vec<_> = engine
+        .manifest
+        .routes
+        .iter()
+        .filter_map(|r| plan.model(r))
+        .collect();
     Ok(Json(json!({"object":"list","data":data})))
+}
+
+async fn model(
+    State(engine): State<Shared>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, Failure> {
+    let store = engine.store.lock().await;
+    let plan = Plan {
+        manifest: &engine.manifest,
+        data: store.current().map_err(|_| Failure::Storage)?,
+        at: now().map_err(|_| Failure::Storage)?,
+        allow_unpriced: engine.allow_unpriced,
+    };
+    let route = engine
+        .manifest
+        .routes
+        .iter()
+        .find(|r| r.id == id)
+        .ok_or(Failure::Unknown)?;
+    Ok(Json(plan.model(route).ok_or(Failure::Unknown)?))
+}
+
+async fn combos(State(engine): State<Shared>) -> Result<Json<Value>, Failure> {
+    let store = engine.store.lock().await;
+    let plan = Plan {
+        manifest: &engine.manifest,
+        data: store.current().map_err(|_| Failure::Storage)?,
+        at: now().map_err(|_| Failure::Storage)?,
+        allow_unpriced: engine.allow_unpriced,
+    };
+    Ok(Json(plan.public_combos()))
+}
+
+async fn edit_config(State(engine): State<Shared>) -> Result<Json<Value>, Response> {
+    super::route_edit::projection(&engine.manifest)
+        .map(Json)
+        .map_err(IntoResponse::into_response)
+}
+
+async fn edit_preview(State(engine): State<Shared>, req: Request) -> Result<Json<Value>, Response> {
+    use super::route_edit::{self, EditError};
+    let mime = req
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next());
+    if !mime.is_some_and(|m| m.trim().eq_ignore_ascii_case("application/json")) {
+        return Err(EditError::Invalid.into_response());
+    }
+    let bytes = timeout(
+        Duration::from_secs(2),
+        to_bytes(req.into_body(), route_edit::PATCH_LIMIT),
+    )
+    .await
+    .map_err(|_| EditError::Invalid.into_response())?
+    .map_err(|_| Failure::TooLarge.into_response())?;
+    let patch = route_edit::parse_patch(&bytes).map_err(IntoResponse::into_response)?;
+    let draft = route_edit::draft(&engine.manifest, patch).map_err(IntoResponse::into_response)?;
+    let store = engine.store.lock().await;
+    let plan = Plan {
+        manifest: &engine.manifest,
+        data: store
+            .current()
+            .map_err(|_| Failure::Storage.into_response())?,
+        at: now().map_err(|_| Failure::Storage.into_response())?,
+        allow_unpriced: engine.allow_unpriced,
+    };
+    // Draft previews describe the default chat request's output requirement,
+    // not the zero-token generic route catalog. Unknown input size is not
+    // predicted, and streaming/tools are off for this default shape.
+    let needs = Needs {
+        tokens: super::chat::default_tokens(),
+        ..Needs::default()
+    };
+    Ok(Json(draft.response(plan.inspect(&draft.route, needs))))
+}
+
+async fn explain(State(engine): State<Shared>, req: Request) -> Result<Json<Value>, Failure> {
+    let mime = req
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next());
+    if !mime.is_some_and(|m| m.trim().eq_ignore_ascii_case("application/json")) {
+        return Err(Failure::Invalid);
+    }
+    let bytes = timeout(Duration::from_secs(2), to_bytes(req.into_body(), 4096))
+        .await
+        .map_err(|_| Failure::Invalid)?
+        .map_err(|_| Failure::TooLarge)?;
+    let preview: Explain = serde_json::from_slice(&bytes).map_err(|_| Failure::Invalid)?;
+    let needs = preview.needs().ok_or(Failure::Invalid)?;
+    let route = engine
+        .manifest
+        .routes
+        .iter()
+        .find(|r| r.id == preview.model)
+        .ok_or(Failure::Unknown)?;
+    let store = engine.store.lock().await;
+    let plan = Plan {
+        manifest: &engine.manifest,
+        data: store.current().map_err(|_| Failure::Storage)?,
+        at: now().map_err(|_| Failure::Storage)?,
+        allow_unpriced: engine.allow_unpriced,
+    };
+    Ok(Json(plan.explain(route, &preview, needs)))
 }
 
 fn authorize(a: &Account, request: RequestBuilder) -> RequestBuilder {
@@ -248,18 +483,30 @@ impl Engine {
             at,
             allow_unpriced: self.allow_unpriced,
         };
-        let pick = plan
-            .candidates(route, needs)
-            .into_iter()
+        let candidates = plan.candidates(route, needs);
+        let pick = candidates
+            .iter()
             .find(|c| c.blocked.is_none() && !tried.contains(&c.account.id.as_str()))
-            .ok_or(if tried.is_empty() {
-                Failure::Unavailable
-            } else {
-                Failure::Refused
+            .ok_or_else(|| {
+                if !tried.is_empty() {
+                    return Failure::Refused;
+                }
+                // Report an exact local reason only if all targets agree.
+                let blocked = candidates.first().and_then(|c| c.blocked);
+                let reason = blocked
+                    .filter(|r| candidates.iter().all(|c| c.blocked == Some(*r)))
+                    .map(Reason::blocked)
+                    .unwrap_or(Reason::NoEligibleTarget);
+                Failure::Unavailable(reason)
             })?;
         let (account, target) = (pick.account, pick.target);
+        let rotation = (route.strategy == Strategy::RoundRobin).then_some((
+            route.id.as_str(),
+            target.priority,
+            target.model.as_str(),
+        ));
         let permit = store
-            .reserve(account, at, self.checker.as_ref())
+            .reserve(account, at, self.checker.as_ref(), rotation)
             .await
             .map_err(|_| Failure::Storage)?;
         Ok((account, target, permit))
@@ -283,7 +530,11 @@ pub(super) fn completed(start: Instant, usage: &Value) -> Outcome {
     }
 }
 
-async fn chat(State(engine): State<Shared>, req: Request) -> Result<Response, Failure> {
+async fn chat(
+    Extension(admission): Extension<Arc<Admission>>,
+    req: Request,
+) -> Result<Response, Failure> {
+    let engine = &admission.engine;
     let received = Instant::now();
     let mime = req
         .headers()
@@ -309,8 +560,13 @@ async fn chat(State(engine): State<Shared>, req: Request) -> Result<Response, Fa
         .find(|r| r.id == chat.model)
         .ok_or(Failure::Unknown)?;
     let mut tried = Vec::new();
+    let mut responded = false;
+    let mut last = Diagnostic::local(Reason::NoEligibleTarget);
     for _ in 0..route.max_attempts.unwrap_or(1) {
-        let (account, target, permit) = engine.choose(route, needs, &tried).await?;
+        let (account, target, permit) = match engine.choose(route, needs, &tried).await {
+            Err(Failure::Refused) => return Err(Failure::Refused.detailed(last)),
+            other => other?,
+        };
         tried.push(account.id.as_str());
         let api = account.api;
         let path = if api == Api::Anthropic {
@@ -333,6 +589,7 @@ async fn chat(State(engine): State<Shared>, req: Request) -> Result<Response, Fa
                     },
                 )
                 .await?;
+            last = Diagnostic::refused(Reason::LeaseClosed, responded, tried.len(), 0);
             continue;
         }
         let request = authorize(account, request);
@@ -349,15 +606,20 @@ async fn chat(State(engine): State<Shared>, req: Request) -> Result<Response, Fa
                         },
                     )
                     .await?;
+                last = Diagnostic::refused(Reason::ConnectFailed, responded, tried.len(), 10);
                 continue;
             }
-            Err(_) => return Err(Failure::Pending),
-            Ok(r) => r,
+            Err(_) => return Err(Failure::Pending.pending_count(tried.len())),
+            Ok(r) => {
+                responded = true;
+                r
+            }
         };
         if let Some((reason, delay)) = refusal(api, &response) {
             engine
                 .finish(&permit, Outcome::Refused { reason, delay })
                 .await?;
+            last = Diagnostic::refused(Reason::refused(reason), responded, tried.len(), delay);
             continue;
         }
         // An explicit validation rejection consumes the attempt. Switching
@@ -378,37 +640,45 @@ async fn chat(State(engine): State<Shared>, req: Request) -> Result<Response, Fa
                     },
                 )
                 .await?;
-            return Err(Failure::Rejected);
+            return Err(Failure::Rejected.detailed(Diagnostic::refused(
+                Reason::InvalidUpstreamRequest,
+                true,
+                tried.len(),
+                0,
+            )));
         }
         if response.status() != StatusCode::OK {
-            return Err(Failure::Pending);
+            return Err(Failure::Pending.pending_count(tried.len()));
         }
         if api == Api::Checked {
             let mut stage = response.headers().get_all("x-hk-stage").iter();
             if stage.next().is_none_or(|v| v != "settled") || stage.next().is_some() {
-                return Err(Failure::Pending);
+                return Err(Failure::Pending.pending_count(tried.len()));
             }
         }
         let id = permit.id;
         let mut reply = if chat.stream {
             stream::response(
-                engine.clone(),
+                admission.clone(),
                 permit,
                 response,
                 start,
                 &chat,
                 api,
                 target.expected_model.clone(),
-            )?
+            )
+            .map_err(|failure| failure.pending_count(tried.len()))?
         } else {
             let bytes = read_limited(response, ANSWER_LIMIT)
                 .await
-                .ok_or(Failure::Pending)?;
+                .ok_or_else(|| Failure::Pending.pending_count(tried.len()))?;
             let read = received.elapsed().as_millis();
             if !model_matches(&bytes, target.expected_model.as_deref()) {
-                return Err(Failure::ModelMismatch);
+                return Err(Failure::ModelMismatch.pending_count(tried.len()));
             }
-            let mut answer = chat.reply(&bytes, target, api).ok_or(Failure::Pending)?;
+            let mut answer = chat
+                .reply(&bytes, target, api)
+                .ok_or_else(|| Failure::Pending.pending_count(tried.len()))?;
             engine
                 .finish(&permit, completed(start, &answer["usage"]))
                 .await?;
@@ -449,5 +719,5 @@ async fn chat(State(engine): State<Shared>, req: Request) -> Result<Response, Fa
         headers.insert("x-rr-attempt", HeaderValue::from(id));
         return Ok(reply);
     }
-    Err(Failure::Refused)
+    Err(Failure::Refused.detailed(last))
 }

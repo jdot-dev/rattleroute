@@ -51,7 +51,13 @@ impl Client {
         };
         match client.ask(args.system.as_deref(), &args.prompt).await {
             Ok(answer) => CallToolResult::structured(answer),
-            Err(reason) => CallToolResult::error(vec![ContentBlock::text(reason)]),
+            Err(error) => {
+                let text = error
+                    .diagnostic()
+                    .map(|d| d.to_string())
+                    .unwrap_or_else(|| error.message().into());
+                CallToolResult::error(vec![ContentBlock::text(text)])
+            }
         }
     }
 }

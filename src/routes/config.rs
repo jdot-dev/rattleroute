@@ -2,6 +2,7 @@
 use crate::{lease::Lease, ledger::read_private, validate_model, BODY_LIMIT};
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
@@ -37,6 +38,18 @@ pub(super) enum Strategy {
     #[default]
     Balanced,
     Latency,
+    Priority,
+    #[serde(rename = "round-robin")]
+    RoundRobin,
+}
+
+impl Strategy {
+    pub(super) const ALL: &'static [Self] = &[
+        Self::Priority,
+        Self::Balanced,
+        Self::Latency,
+        Self::RoundRobin,
+    ];
 }
 
 #[derive(Deserialize)]
@@ -97,7 +110,7 @@ impl TryFrom<Registration> for Account {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Target {
     pub account: String,
@@ -118,7 +131,7 @@ pub(super) struct Target {
     pub completion_tokens: bool,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Route {
     pub id: String,
@@ -136,6 +149,8 @@ pub(super) struct Manifest {
     pub state: PathBuf,
     pub accounts: Vec<Account>,
     pub routes: Vec<Route>,
+    #[serde(skip)]
+    pub revision: String,
 }
 
 pub(crate) fn valid_id(name: &str) -> bool {
@@ -189,9 +204,18 @@ impl Manifest {
     pub fn read(path: &Path) -> Result<Self, &'static str> {
         let bytes = read_private(path, 2 * 1024 * 1024)
             .map_err(|_| "expected an absolute 0600 route manifest in a 0700 directory")?;
-        let config: Self =
-            serde_json::from_slice(&bytes).map_err(|_| "invalid route manifest JSON or field")?;
+        Self::from_bytes(&bytes)
+    }
+
+    // Digest the exact input bytes, not live credentials loaded after parsing.
+    pub(super) fn from_bytes(bytes: &[u8]) -> Result<Self, &'static str> {
+        if bytes.is_empty() || bytes.len() > 2 * 1024 * 1024 {
+            return Err("route manifest size invalid");
+        }
+        let mut config: Self =
+            serde_json::from_slice(bytes).map_err(|_| "invalid route manifest JSON or field")?;
         config.validate()?;
+        config.revision = format!("{:x}", Sha256::digest(bytes));
         Ok(config)
     }
 
@@ -234,37 +258,45 @@ impl Manifest {
             }
         }
         ids.clear();
-        for r in &self.routes {
-            if !valid_id(&r.id)
-                || !ids.insert(&r.id)
-                || !(1..=128).contains(&r.targets.len())
-                || !(1..=4.min(r.targets.len())).contains(&r.max_attempts.unwrap_or(1))
-            {
+        for route in &self.routes {
+            if !ids.insert(&route.id) {
                 return Err("invalid route ID, target count or attempt limit");
             }
-            let mut seen = BTreeSet::new();
-            for t in &r.targets {
-                let a = self.account(&t.account).ok_or("unknown target account")?;
-                if !seen.insert((&t.account, &t.model))
-                    || !valid_model(&t.model)
-                    || t.expected_model
-                        .as_deref()
-                        .is_some_and(|id| a.api == Api::Checked || !valid_model(id))
-                    || !(1..=65536).contains(&t.max_tokens)
-                    || t.max_input_bytes
-                        .is_some_and(|n| !(1..=BODY_LIMIT).contains(&n))
-                    || (a.api == Api::Checked
-                        && (validate_model(&t.model).is_err() || t.max_tokens > 4096))
-                    || (matches!(a.api, Api::Checked | Api::Anthropic)
-                        && (t.stream || t.tools || t.completion_tokens))
-                {
-                    return Err("invalid target model, capabilities or bounds");
-                }
-                if (r.access == Access::Local && a.api != Api::Local)
-                    || (r.access != Access::Unpriced && a.api.metered())
-                {
-                    return Err("route access does not allow this target");
-                }
+            self.validate_route(route)?;
+        }
+        Ok(())
+    }
+
+    // Reuse the exact target/access/capability validation for draft routes.
+    pub(super) fn validate_route(&self, r: &Route) -> Result<(), &'static str> {
+        if !valid_id(&r.id)
+            || !(1..=128).contains(&r.targets.len())
+            || !(1..=4.min(r.targets.len())).contains(&r.max_attempts.unwrap_or(1))
+        {
+            return Err("invalid route ID, target count or attempt limit");
+        }
+        let mut seen = BTreeSet::new();
+        for t in &r.targets {
+            let a = self.account(&t.account).ok_or("unknown target account")?;
+            if !seen.insert((&t.account, &t.model))
+                || !valid_model(&t.model)
+                || t.expected_model
+                    .as_deref()
+                    .is_some_and(|id| a.api == Api::Checked || !valid_model(id))
+                || !(1..=65536).contains(&t.max_tokens)
+                || t.max_input_bytes
+                    .is_some_and(|n| !(1..=BODY_LIMIT).contains(&n))
+                || (a.api == Api::Checked
+                    && (validate_model(&t.model).is_err() || t.max_tokens > 4096))
+                || (matches!(a.api, Api::Checked | Api::Anthropic)
+                    && (t.stream || t.tools || t.completion_tokens))
+            {
+                return Err("invalid target model, capabilities or bounds");
+            }
+            if (r.access == Access::Local && a.api != Api::Local)
+                || (r.access != Access::Unpriced && a.api.metered())
+            {
+                return Err("route access does not allow this target");
             }
         }
         Ok(())

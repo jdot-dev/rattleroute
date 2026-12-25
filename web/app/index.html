@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#081a20">
+  <meta name="referrer" content="no-referrer">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <title>RattleRoute Operator</title>
+  <link rel="manifest" href="/app/manifest.webmanifest">
+  <link rel="icon" type="image/svg+xml" href="/app/icon.svg">
+  <link rel="apple-touch-icon" href="/app/icon-192.png">
+  <link rel="stylesheet" href="/app/app.css">
+  <link rel="stylesheet" href="/dashboard/assets/route-editor.css">
+<script defer src="/dashboard/assets/route-editor.js"></script>
+<script defer src="/app/app.js"></script>
+</head>
+<body>
+  <header class="masthead">
+    <div class="brand"><img src="/app/icon.svg" alt="" width="40" height="40"><div><strong>RattleRoute</strong><span>Operator</span></div></div>
+    <div class="head-actions">
+      <span id="connection" class="badge" role="status">Locked</span>
+      <button id="lock" type="button" hidden>Lock</button>
+    </div>
+  </header>
+  <main id="main">
+    <section id="login" class="panel login">
+      <p class="eyebrow">LOCAL GATEWAY</p>
+      <h1>Connect to your router</h1>
+      <p>Inspect route choices, pending requests and account limits. This app is read-only; opening it never sends a model request.</p>
+      <form id="connect" method="post" autocomplete="off">
+        <label for="key">Router client key</label>
+        <input id="key" type="password" required autocomplete="off" spellcheck="false" autocapitalize="off">
+        <button class="primary" type="submit" id="connect-button">Connect</button>
+      </form>
+      <p class="muted">The key stays only in this page's memory. Leaving or hiding the app locks it. Use a trusted local connection.</p>
+    </section>
+    <p id="notice" role="alert" hidden></p>
+    <section id="workspace" hidden>
+      <div class="toolbar"><div><p class="eyebrow">ROUTER SNAPSHOT</p><h1 id="view-title">Overview</h1></div><button type="button" id="refresh">Refresh</button></div>
+      <p id="snapshot" class="muted" aria-live="polite"></p>
+      <section id="overview" aria-label="Overview"></section>
+      <section id="routes" aria-label="Routes" hidden><label for="filter">Find a route or model</label><input id="filter" type="search" placeholder="Filter routes" spellcheck="false"><div id="route-list"></div></section>
+      <section id="accounts" aria-label="Accounts" hidden></section>
+      <nav id="tabs" aria-label="App navigation">
+        <button data-view="overview" aria-pressed="true" type="button">Overview</button>
+        <button data-view="routes" aria-pressed="false" type="button">Routes</button>
+        <button data-view="accounts" aria-pressed="false" type="button">Accounts</button>
+      </nav>
+    </section>
+    <noscript>Enable JavaScript to connect. No router key is submitted by this static page.</noscript>
+  </main>
+  <footer class="footer"><span>Read-only • No provider probes</span><div><a href="/dashboard">Open dashboard</a><button type="button" id="install" hidden>Install app</button></div></footer>
+</body>
+</html>

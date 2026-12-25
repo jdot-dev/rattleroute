@@ -1,6 +1,6 @@
 //! One durable account record across all model aliases. A pending attempt
 //! survives cancellation, midnight, process death and changes to the manifest.
-use super::config::Account;
+use super::config::{valid_id, valid_model, Account};
 use crate::{
     ledger::{check_file, private_dir, read_private},
     policy, Checker, Decision,
@@ -61,14 +61,20 @@ impl Usage {
         )
     }
 
-    pub fn blocked(&self, a: &Account, at: u64) -> Option<&'static str> {
-        let (daily, minute) = self.remaining(a, at);
-        if self.pending.is_some() {
-            Some(if self.live.upgrade().is_some() {
+    fn pending_state(&self) -> Option<&'static str> {
+        self.pending.map(|_| {
+            if self.live.upgrade().is_some() {
                 "busy"
             } else {
                 "review"
-            })
+            }
+        })
+    }
+
+    pub fn blocked(&self, a: &Account, at: u64) -> Option<&'static str> {
+        let (daily, minute) = self.remaining(a, at);
+        if let Some(pending) = self.pending_state() {
+            Some(pending)
         } else if a.key_env.is_some() && a.key.is_none() {
             Some("missing_key")
         } else if a.lease.is_some() && !a.grant.as_ref().is_some_and(|g| g.active()) {
@@ -85,12 +91,32 @@ impl Usage {
     }
 }
 
+/// Each cursor records the exact target and debit that consumed a position.
+/// Keep priority tiers separate: exhausting or failing into a lower tier must
+/// never move another tier's next position.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RoundRobinCursor {
+    pub account: String,
+    pub model: String,
+    pub attempt: u64,
+}
+
 #[derive(Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Snapshot {
     pub sequence: u64,
     pub updated: u64,
     pub accounts: BTreeMap<String, Usage>,
+    // An empty map is omitted, so existing RR1 files decode/re-encode
+    // byte-for-byte and old non-round-robin configurations need no migration.
+    // Older readers must fail closed once a cursor has actually been written.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    round_robin: BTreeMap<String, BTreeMap<u16, RoundRobinCursor>>,
+    // A detached reader cannot observe the process-local live permits.
+    // Do not change the durable format or give disk inspection authority.
+    #[serde(skip)]
+    from_disk: bool,
 }
 
 impl Snapshot {
@@ -107,10 +133,24 @@ impl Snapshot {
     pub fn read(path: &Path) -> Result<Self, &'static str> {
         let bytes = read_private(path, LIMIT).map_err(|_| INVALID)?;
         let (_, body) = bytes.split_at_checked(69).ok_or(INVALID)?;
-        let data: Self = serde_json::from_slice(body).map_err(|_| INVALID)?;
-        if data.encode().map_err(|_| INVALID)? != bytes || data.updated > now()? {
+        let mut data: Self = serde_json::from_slice(body).map_err(|_| INVALID)?;
+        if data.encode().map_err(|_| INVALID)? != bytes
+            || data.updated > now()?
+            || data.round_robin.iter().any(|(route, tiers)| {
+                !valid_id(route)
+                    || tiers.is_empty()
+                    || tiers.values().any(|cursor| {
+                        !valid_id(&cursor.account)
+                            || !valid_model(&cursor.model)
+                            || cursor.attempt == 0
+                            || cursor.attempt > data.sequence
+                            || data.usage(&cursor.account).last < cursor.attempt
+                    })
+            })
+        {
             return Err(INVALID);
         }
+        data.from_disk = true;
         Ok(data)
     }
 
@@ -118,6 +158,39 @@ impl Snapshot {
         static EMPTY: std::sync::LazyLock<Usage> = std::sync::LazyLock::new(Usage::default);
         self.accounts.get(id).unwrap_or(&EMPTY)
     }
+
+    pub fn rotation(&self, route: &str) -> Option<&BTreeMap<u16, RoundRobinCursor>> {
+        self.round_robin.get(route)
+    }
+
+    pub fn source(&self) -> &'static str {
+        if self.from_disk {
+            "disk"
+        } else {
+            "live"
+        }
+    }
+
+    pub fn pending_state(&self, id: &str) -> Option<&'static str> {
+        self.usage(id).pending_state().map(|state| {
+            if self.from_disk {
+                "pending_unknown"
+            } else {
+                state
+            }
+        })
+    }
+
+    pub fn blocked(&self, a: &Account, at: u64) -> Option<&'static str> {
+        self.pending_state(&a.id)
+            .or_else(|| self.usage(&a.id).blocked(a, at))
+    }
+}
+
+// Bind a status view to the configured state path without disclosing the path.
+// Not remote attestation: the operator must trust the local listener.
+pub(super) fn state_id(path: &Path) -> String {
+    format!("{:x}", Sha256::digest(path.as_os_str().as_encoded_bytes()))
 }
 
 pub(super) struct Store {
@@ -173,8 +246,11 @@ impl Store {
             .open(path)
             .map_err(|_| INVALID)?;
         lock.try_lock().map_err(|_| INVALID)?;
-        let data = Snapshot::read(path)?;
+        let mut data = Snapshot::read(path)?;
         check_file(path, Some(&lock)).map_err(|_| INVALID)?;
+        // This process holds the state lock. Any persisted pending attempt
+        // has no in-flight permit in the new owner and requires review.
+        data.from_disk = false;
         let image = data.encode().map_err(|_| INVALID)?;
         Ok(Self {
             path: path.into(),
@@ -213,6 +289,7 @@ impl Store {
         a: &Account,
         at: u64,
         checker: Option<&Checker>,
+        rotation: Option<(&str, u16, &str)>,
     ) -> Result<Permit, &'static str> {
         let u = self.data.usage(&a.id);
         if u.blocked(a, at).is_some() || self.failed || at < self.data.updated {
@@ -250,6 +327,22 @@ impl Store {
         u.last = id;
         u.pending = Some(id);
         u.live = Arc::downgrade(&live);
+        if let Some((route, priority, model)) = rotation {
+            self.data
+                .round_robin
+                .entry(route.to_owned())
+                .or_default()
+                .insert(
+                    priority,
+                    RoundRobinCursor {
+                        account: a.id.clone(),
+                        model: model.to_owned(),
+                        attempt: id,
+                    },
+                );
+        }
+        // Cursor and pending debit become durable in the same state replacement.
+        // A failed write, refusal, cancellation or review cannot refund either.
         self.save(at)?;
         Ok(Permit {
             account: a.id.clone(),

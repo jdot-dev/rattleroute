@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>RattleRoute · Operator dashboard</title>
+<link rel="stylesheet" href="/dashboard/assets/dashboard.css">
+<link rel="stylesheet" href="/dashboard/assets/route-editor.css">
+<script defer src="/dashboard/assets/route-editor.js"></script>
+<script defer src="/dashboard/assets/dashboard.js"></script>
+</head>
+<body>
+<a class="skip-link" href="#main">Skip navigation</a>
+<div class="shell">
+<aside class="sidebar">
+  <a class="brand" href="/dashboard" aria-label="RattleRoute overview">
+    <span class="mark" aria-hidden="true">R<span>R</span></span><span>RattleRoute<small>OPERATOR CONSOLE</small></span>
+  </a>
+  <p class="nav-label">Observe</p>
+  <nav aria-label="Dashboard">
+    <button class="nav current" data-view="overview" aria-current="page"><span aria-hidden="true">◫</span>Overview</button>
+    <button class="nav" data-view="accounts"><span aria-hidden="true">▥</span>Providers &amp; accounts</button>
+    <button class="nav" data-view="models"><span aria-hidden="true">◇</span>Models</button>
+    <button class="nav" data-view="routes"><span aria-hidden="true">⎇</span>Combos &amp; routing</button>
+    <button class="nav" data-view="review"><span aria-hidden="true">◉</span>Usage &amp; review</button>
+  </nav>
+  <div class="side-note"><span class="eyebrow">LOCAL WORKSPACE</span><p>Read-only inspection.<br>No prompts, provider probes, or configuration writes.</p><a href="/app">Open mobile app ↗</a></div>
+</aside>
+<div class="workspace">
+<header class="topbar">
+  <div><span class="eyebrow">NAMED ROUTE LISTENER</span><p class="status-line"><span class="dot" id="status-dot"></span><span id="session-status" role="status">Locked</span></p></div>
+  <div class="top-actions"><button id="refresh" class="secondary" type="button" disabled>Refresh</button><button id="lock" class="secondary" type="button" disabled>Lock</button></div>
+</header>
+<main id="main" tabindex="-1">
+  <div class="page-title"><div><p class="eyebrow" id="page-eyebrow">CONTROL PLANE</p><h1 id="page-title">Overview</h1><p id="page-description" class="muted">Inspect the listener before you dispatch work.</p></div><span id="freshness" class="tag neutral">No snapshot</span></div>
+  <section class="auth-card panel" id="auth-panel" aria-labelledby="auth-title">
+    <div class="lock-mark" aria-hidden="true">⌑</div>
+    <div><h2 id="auth-title">Connect to your local listener</h2>
+      <p class="muted">Enter the listener's <code>RR_CLIENT_KEY</code>. This dashboard reads the same routes and models APIs used by the CLI.</p>
+      <form id="connect-form" autocomplete="off">
+        <label for="client-key">Client key</label>
+        <div class="connect-row"><input id="client-key" type="password" autocomplete="off" spellcheck="false" autocapitalize="off" required maxlength="512" aria-describedby="auth-help"><button class="primary" type="submit">Connect</button></div>
+      </form>
+      <p id="auth-help" class="muted small">Key stays in this page's memory, never in storage, a URL or cookies. Only enter a key for a listener you trust. Lock or leave the page to clear it.</p>
+      <p id="auth-error" role="alert" class="error" hidden></p>
+    </div>
+  </section>
+  <section id="data-panel" hidden>
+    <div class="snapshot-bar">
+      <span id="snapshot-source"></span><span id="snapshot-sequence"></span><span id="snapshot-updated"></span>
+      <label class="live-setting"><input type="checkbox" id="auto-refresh"> Refresh every 15s</label>
+    </div>
+    <div id="view-controls" class="view-controls" hidden><label for="search">Filter this view</label><input type="search" id="search" placeholder="Find route, model, or account" autocomplete="off"></div>
+    <div id="content" aria-live="polite"></div>
+  </section>
+</main>
+<footer>RattleRoute · local operator view <span>API: /v1/routes &amp; /v1/models</span></footer>
+</div>
+</div>
+</body>
+</html>
